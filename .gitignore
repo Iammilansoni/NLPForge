@@ -13,15 +13,22 @@ __pycache__/
 .venv/
 .venv-eval/
 venv/
+.coverage
+coverage.xml
+htmlcov/
 
 # Node / Next.js
 node_modules/
 .next/
 out/
+*.tsbuildinfo
 
 # Eval artefacts (results.json is regenerated; BENCHMARK.md is committed by hand)
 evals/results/per_query.json
 
-# Editor / OS
+# Editor / IDE / OS
 .DS_Store
+Thumbs.db
+.idea/
 *.swp
+*.swo

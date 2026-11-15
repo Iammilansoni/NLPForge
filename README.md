@@ -189,7 +189,8 @@ scripts/           demo recording, GIF builder, smoke test, tenancy check
 ```
 
 Request flow, data model, tenancy and failure behaviour are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); verification and demo script guides are in
+[scripts/README.md](scripts/README.md).
 </details>
 
 <details>
