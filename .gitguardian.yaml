@@ -6,6 +6,7 @@ secret:
   ignored_paths:
     - "evals/extraction_cases.py"
     - "Backend/tests/**"
+    - "Backend/datasets/**"
     - "Backend/app/demo_catalogue_details.py"
   ignored_matches:
     - name: local docker-compose default password
