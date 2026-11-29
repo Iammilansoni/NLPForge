@@ -9,6 +9,8 @@ request body that passes the endpoint's JSON Schema. Rules read what's stated ou
 fills only the rest, and any value it proposes has to appear in the request before it's used.
 **Measured, grounded, and runnable with zero API keys.**
 
+[![CI](https://github.com/Iammilansoni/NLPForge/actions/workflows/ci.yml/badge.svg)](https://github.com/Iammilansoni/NLPForge/actions/workflows/ci.yml)
+[![Security Audit](https://github.com/Iammilansoni/NLPForge/actions/workflows/security.yml/badge.svg)](https://github.com/Iammilansoni/NLPForge/actions/workflows/security.yml)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
