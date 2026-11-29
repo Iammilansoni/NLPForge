@@ -132,7 +132,7 @@ The hybrid skips the model on 42% of requests. Methodology, per-tier numbers and
 Needs Docker (Compose v2.24+) and about 6 GB of free RAM for the local LLM.
 
 ```bash
-git clone https://github.com/Iammilansoni/NLPFT-2.git && cd NLPFT-2
+git clone https://github.com/Iammilansoni/NLPForge.git && cd NLPForge
 cp .env.example .env          # set POSTGRES_PASSWORD, REDIS_PASSWORD and SECRET_KEY
 docker compose up -d --build  # first boot pulls ~2.3 GB of Ollama models
 ```
