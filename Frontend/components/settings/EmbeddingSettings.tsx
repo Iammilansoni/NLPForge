@@ -39,6 +39,18 @@ function countDatasets(groups: EmbeddingGroup[]): number {
   return groups.reduce((n, g) => n + g.datasets.length, 0)
 }
 
+type EmbeddingProviderOption = EmbeddingSettingsResponse['providers'][number]
+
+function providerStatusLabel(p: EmbeddingProviderOption): string {
+  if (p.connected) {
+    return p.credential_source === 'deployment' ? 'Ready (deployment key)' : 'Ready'
+  }
+  if (p.last_error_code === 'AUTH') {
+    return p.credential_source === 'deployment' ? 'Deployment key rejected' : 'API key rejected'
+  }
+  return 'Needs your API key'
+}
+
 export function EmbeddingSettings({ onOpenProviders }: EmbeddingSettingsProps) {
   const queryClient = useQueryClient()
   const { data, isLoading, error } = useQuery({
@@ -264,10 +276,15 @@ export function EmbeddingSettings({ onOpenProviders }: EmbeddingSettingsProps) {
                   {p.local && <Badge variant="info">Local</Badge>}
                   {p.free_tier && !p.local && <Badge variant="success">Free tier</Badge>}
                 </p>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  {p.connected
-                    ? p.credential_source === 'deployment' ? 'Ready (deployment key)' : 'Ready'
-                    : 'Needs your API key'}
+                <p
+                  className={cn(
+                    'mt-0.5 text-xs',
+                    !p.connected && p.last_error_code === 'AUTH'
+                      ? 'text-destructive'
+                      : 'text-muted-foreground',
+                  )}
+                >
+                  {providerStatusLabel(p)}
                 </p>
               </div>
             </button>
@@ -280,8 +297,21 @@ export function EmbeddingSettings({ onOpenProviders }: EmbeddingSettingsProps) {
               <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border/60 p-4 text-sm sm:flex-row sm:items-center sm:justify-between">
                 <p className="flex items-start gap-2 text-muted-foreground">
                   <KeyRound className="mt-0.5 h-4 w-4 shrink-0" />
-                  To embed with {provider.label}, add your API key as a connection first.
-                  {!provider.list_requires_key && ' You can browse its models below meanwhile.'}
+                  <span>
+                    {provider.last_error_code === 'AUTH' ? (
+                      <>
+                        {provider.last_error ?? `${provider.label} rejected the configured API key.`}{' '}
+                        {provider.credential_source === 'deployment'
+                          ? 'Update the server key or add your own connection in AI Providers.'
+                          : 'Update your key in AI Providers.'}
+                      </>
+                    ) : (
+                      <>
+                        To embed with {provider.label}, add your API key as a connection first.
+                        {!provider.list_requires_key && ' You can browse its models below meanwhile.'}
+                      </>
+                    )}
+                  </span>
                 </p>
                 <div className="flex shrink-0 gap-2">
                   {provider.key_url && (

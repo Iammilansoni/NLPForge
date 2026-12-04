@@ -434,6 +434,36 @@ class TestOllamaProvider:
             assert isinstance(response, LLMResponse)
             assert response.content == "Hello! How can I help you?"
             assert response.provider == "ollama"
+            sent_payload = mock_client.post.call_args.kwargs["json"]
+            assert "format" not in sent_payload
+
+    async def test_structured_response_format_forwarded(self):
+        """Test response_format on LLMConfig is forwarded as Ollama 'format'."""
+        from app.llm.providers.ollama_provider import OllamaLLMProvider
+
+        schema = {"type": "array", "items": {"type": "object"}}
+        cfg = LLMConfig(max_tokens=1024, response_format=schema)
+        assert LLMConfig.from_dict(cfg.to_dict()).response_format == schema
+
+        provider = OllamaLLMProvider(
+            model="llama3.2:3b",
+            base_url="http://localhost:11434",
+            auto_pull=False,
+        )
+        mock_response = create_mock_response(200, {
+            **OLLAMA_SUCCESS_RESPONSE,
+            "message": {"role": "assistant", "content": '[{"query": "test"}]'},
+        })
+
+        with patch.object(provider, '_get_client') as mock_get_client:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_get_client.return_value = mock_client
+
+            response = await provider.generate(prompt="Hello", config=cfg)
+            assert response.content == '[{"query": "test"}]'
+            sent_payload = mock_client.post.call_args.kwargs["json"]
+            assert sent_payload["format"] == schema
     
     async def test_model_not_found_error(self):
         """Test model not found error handling"""

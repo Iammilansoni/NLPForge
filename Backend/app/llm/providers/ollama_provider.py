@@ -274,6 +274,8 @@ class OllamaLLMProvider(BaseLLMProvider):
         
         if config.stop_sequences:
             payload["options"]["stop"] = config.stop_sequences
+        if config.response_format is not None:
+            payload["format"] = config.response_format
         
         try:
             client = await self._get_client()

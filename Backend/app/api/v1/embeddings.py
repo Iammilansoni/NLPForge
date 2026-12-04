@@ -35,10 +35,15 @@ from app.services.model_access import (
     deployment_embedder_dimension,
     resolve_credential,
 )
-from app.services.model_catalog_service import list_catalog
+from app.services.model_catalog_service import list_catalog, list_sources
 from app.services.multi_model_embedding_service import embedding_groups, queue_embedding
 
 router = APIRouter(prefix="/embeddings", tags=["Embeddings"])
+
+_CREDENTIAL_SOURCE_TO_SCOPE = {
+    "deployment": "shared",
+    "connection": "yours",
+}
 
 
 def _raise(exc: EmbeddingError, status_code: int = status.HTTP_400_BAD_REQUEST) -> None:
@@ -52,6 +57,11 @@ async def _overview(db: AsyncSession, user: User) -> dict:
     for group in groups:
         group["matches_active"] = active.matches(group["provider"], group["model_id"], group["dimension"])
 
+    sources_by_key = {
+        (row["provider"], row["scope"]): row
+        for row in await list_sources(db, user.u_id)
+    }
+
     providers = []
     for spec in embedding_providers():
         try:
@@ -59,7 +69,23 @@ async def _overview(db: AsyncSession, user: User) -> dict:
             connected, source = True, credential.source
         except EmbeddingError:
             connected, source = False, None
-        providers.append({**spec.public_dict(), "connected": connected, "credential_source": source})
+
+        catalog_source = sources_by_key.get((spec.id, _CREDENTIAL_SOURCE_TO_SCOPE.get(source or "", "")))
+        auth_failed = (
+            catalog_source
+            if catalog_source and catalog_source.get("last_error_code") == "AUTH"
+            else None
+        )
+        if auth_failed:
+            connected = False
+
+        providers.append({
+            **spec.public_dict(),
+            "connected": connected,
+            "credential_source": source,
+            "last_error_code": auth_failed["last_error_code"] if auth_failed else None,
+            "last_error": auth_failed["last_error"] if auth_failed else None,
+        })
 
     catalogue = await list_catalog(db, user.u_id, kind="embedding")
     return {
