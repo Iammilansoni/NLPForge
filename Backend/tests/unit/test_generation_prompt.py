@@ -30,3 +30,23 @@ def test_prompt_without_samples_uses_an_unrelated_domain_example():
         "", 10, None, {"name": "X", "description": "Does X.", "parameters": [], "sample_requests": []}
     )
     assert "unrelated weather API" in prompt
+
+
+def test_extract_json_handles_wrapped_and_bracket_bearing_queries():
+    gen = EnterpriseDatasetGenerator()
+
+    wrapped = '{"test_cases": [{"query": "Find items matching [a-z]", "request": {"q": "abc"}}]}'
+    cases = gen._extract_json_from_response(wrapped)
+    assert len(cases) == 1
+    assert cases[0]["query"] == "Find items matching [a-z]"
+
+    direct_array = '[{"query": "Cancel order 101", "request": {"order_id": "101"}}]'
+    assert len(gen._extract_json_from_response(direct_array)) == 1
+
+
+def test_ollama_config_attaches_structured_json_schema():
+    cfg = EnterpriseDatasetGenerator._build_ollama_config(num_examples=5)
+    assert isinstance(cfg.response_format, dict)
+    assert cfg.response_format["type"] == "array"
+    assert "query" in cfg.response_format["items"]["required"]
+    assert cfg.max_tokens == 2500

@@ -19,7 +19,7 @@ import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from app.core.logger import logger
 
@@ -73,6 +73,7 @@ class LLMConfig:
     stop_sequences: Optional[List[str]] = None
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
+    response_format: Optional[Union[str, Dict[str, Any]]] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary, excluding None values"""
@@ -89,6 +90,8 @@ class LLMConfig:
             result["presence_penalty"] = self.presence_penalty
         if self.frequency_penalty != 0.0:
             result["frequency_penalty"] = self.frequency_penalty
+        if self.response_format is not None:
+            result["response_format"] = self.response_format
         return result
     
     @classmethod
@@ -102,6 +105,7 @@ class LLMConfig:
             stop_sequences=data.get("stop_sequences"),
             presence_penalty=data.get("presence_penalty", 0.0),
             frequency_penalty=data.get("frequency_penalty", 0.0),
+            response_format=data.get("response_format"),
         )
 
 

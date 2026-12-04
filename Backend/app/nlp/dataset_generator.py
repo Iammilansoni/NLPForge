@@ -389,21 +389,24 @@ Return ONLY the JSON array, nothing else."""
                 logger.error(f"Response start: {response_text[:300]}")
                 return []
            
+            candidates = [response_text]
             bracket_start = response_text.find("[")
             bracket_end = response_text.rfind("]")
-            
             if bracket_start != -1 and bracket_end != -1 and bracket_end > bracket_start:
-                response_text = response_text[bracket_start:bracket_end + 1]
-                logger.debug(f"Extracted array bounds: {len(response_text)} chars")
-            
-            try:
-                data = json.loads(response_text)
-                return self._process_parsed_json(data)
-            except json.JSONDecodeError as e:
-                logger.warning(f"Initial JSON parse failed: {e}")
-            except Exception as e:
-                logger.error(f"Unexpected error during JSON parse: {type(e).__name__}: {e}")
-                return []
+                bracketed = response_text[bracket_start:bracket_end + 1]
+                if bracketed != response_text:
+                    response_text = bracketed
+                    logger.debug(f"Extracted array bounds: {len(response_text)} chars")
+                    candidates.append(bracketed)
+
+            for candidate in candidates:
+                try:
+                    return self._process_parsed_json(json.loads(candidate))
+                except json.JSONDecodeError as e:
+                    logger.warning(f"Initial JSON parse failed: {e}")
+                except Exception as e:
+                    logger.error(f"Unexpected error during JSON parse: {type(e).__name__}: {e}")
+                    return []
             
             fixed_text = response_text
             
@@ -730,6 +733,54 @@ Return ONLY the JSON array, nothing else."""
         async with AsyncSessionLocal() as db:
             return await self._load_provider_async(db, user_id)
     
+    _OLLAMA_DATASET_SCHEMA: Dict[str, Any] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "request": {"type": "object"},
+                "expected_response": {"type": "object"},
+                "scenario_type": {"type": "string", "enum": ["valid", "edge", "extreme"]},
+                "test_category": {
+                    "type": "string",
+                    "enum": ["valid_flow", "typo", "boundary", "error_case", "paraphrase"],
+                },
+                "intent_type": {
+                    "type": "string",
+                    "enum": ["create", "read", "update", "delete", "query"],
+                },
+                "confidence_score": {"type": "number"},
+                "notes": {"type": "string"},
+            },
+            "required": [
+                "query",
+                "request",
+                "expected_response",
+                "scenario_type",
+                "test_category",
+                "intent_type",
+                "confidence_score",
+                "notes",
+            ],
+        },
+    }
+
+    @classmethod
+    def _build_ollama_config(cls, num_examples: int, db_max_tokens: Optional[Any] = None):
+        """Build CPU-budgeted LLMConfig with Ollama structured JSON schema constraints."""
+        from app.llm.providers.base import LLMConfig
+
+        # Local CPU inference slows down if num_predict floors at 16k; each JSON test case uses ~150-350 tokens.
+        estimated_tokens = max(1024, num_examples * 500)
+        max_tokens = min(int(db_max_tokens), estimated_tokens) if db_max_tokens else min(estimated_tokens, 8192)
+        return LLMConfig(
+            temperature=0.7,
+            max_tokens=min(max_tokens, 65536),
+            top_p=0.9,
+            response_format=cls._OLLAMA_DATASET_SCHEMA,
+        )
+
     async def _call_llm_api(self, system_prompt: str, user_prompt: str, num_examples: int, user_id: Optional[str] = None, db: Optional[Any] = None) -> str:
         """
         Call LLM API using configured provider (priority) or fallback to Gemini.
@@ -762,9 +813,7 @@ Return ONLY the JSON array, nothing else."""
             # as a safe estimate, capped at the model's maximum (65536).
             db_max_tokens = getattr(self, '_db_max_tokens', None) or getattr(provider, 'max_tokens', None) or getattr(getattr(provider, 'config', None), 'max_tokens', None)
             if self.provider.lower() == "ollama":
-                # Local CPU inference slows down if num_predict floors at 16k; each JSON test case uses ~150-350 tokens.
-                estimated_tokens = max(1024, num_examples * 500)
-                max_tokens_to_use = min(int(db_max_tokens), estimated_tokens) if db_max_tokens else min(estimated_tokens, 8192)
+                config = self._build_ollama_config(num_examples, db_max_tokens)
             else:
                 per_example_tokens = 2000
                 estimated_tokens = num_examples * per_example_tokens
@@ -772,13 +821,11 @@ Return ONLY the JSON array, nothing else."""
                     max_tokens_to_use = min(int(db_max_tokens), estimated_tokens)
                 else:
                     max_tokens_to_use = max(estimated_tokens, 16384)
-            max_tokens_to_use = min(max_tokens_to_use, 65536)  # hard cap
-
-            config = LLMConfig(
-                temperature=0.7,
-                max_tokens=max_tokens_to_use,
-                top_p=0.9,
-            )
+                config = LLMConfig(
+                    temperature=0.7,
+                    max_tokens=min(max_tokens_to_use, 65536),  # hard cap
+                    top_p=0.9,
+                )
             
             # Retry transient errors (timeouts, network) up to 3 times with backoff
             max_retries = 3
@@ -844,7 +891,7 @@ Return ONLY the JSON array, nothing else."""
         # Local mode with nothing (working) configured: use the Ollama model the
         # stack already runs for extraction, so generation works with zero keys.
         if local_mode:
-            return await self._call_local_ollama(system_prompt, user_prompt)
+            return await self._call_local_ollama(system_prompt, user_prompt, num_examples)
 
         raise ValueError(
             "No LLM provider available. "
@@ -852,10 +899,9 @@ Return ONLY the JSON array, nothing else."""
             "or set GEMINI_API_KEY in your environment for fallback."
         )
     
-    async def _call_local_ollama(self, system_prompt: str, user_prompt: str) -> str:
+    async def _call_local_ollama(self, system_prompt: str, user_prompt: str, num_examples: int = 5) -> str:
         """Generate with the stack's local Ollama model (EXTRACTION_MODEL)."""
         from app.llm.provider_factory import LLMProviderFactory
-        from app.llm.providers.base import LLMConfig
 
         model = os.getenv("EXTRACTION_MODEL", "llama3.2:3b")
         local = LLMProviderFactory.create(
@@ -865,7 +911,9 @@ Return ONLY the JSON array, nothing else."""
         logger.info(f"Generating with local Ollama model {model}")
         try:
             response = await local.generate(
-                prompt=user_prompt, system_prompt=system_prompt, config=LLMConfig(max_tokens=4096)
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+                config=self._build_ollama_config(num_examples),
             )
             return response.content
         finally:

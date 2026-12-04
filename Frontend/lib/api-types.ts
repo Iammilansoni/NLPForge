@@ -622,7 +622,14 @@ export interface EmbeddingGroup {
 export interface EmbeddingSettingsResponse {
   active: EmbeddingSelection;
   deployment_default: { provider: string; provider_label: string; model_id: string; dimension: number };
-  providers: Array<ProviderInfo & { connected: boolean; credential_source: string | null }>;
+  providers: Array<
+    ProviderInfo & {
+      connected: boolean;
+      credential_source: string | null;
+      last_error_code?: string | null;
+      last_error?: string | null;
+    }
+  >;
   models: CatalogModel[];
   groups: EmbeddingGroup[];
   needs_reembed: Array<{ dataset_id: string; name: string; rows: number }>;
