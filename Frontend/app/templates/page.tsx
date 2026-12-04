@@ -524,7 +524,7 @@ export default function TemplatesPage() {
       </section>
 
       {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-6 py-8">
+      <div className="max-w-7xl mx-auto px-6 py-8">
         {/* Toolbar */}
         <div className="flex flex-col lg:flex-row gap-4 items-start lg:items-center justify-between mb-8">
           {/* Search */}
@@ -857,7 +857,7 @@ export default function TemplatesPage() {
             </div>
           </div>
         )}
-      </main>
+      </div>
 
       {/* Onboarding Tour */}
       <OnboardingTour tourId="templates" />

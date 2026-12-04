@@ -16,7 +16,7 @@ import csv
 import json
 import os
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from uuid import UUID
 
 import pandas as pd
@@ -761,12 +761,17 @@ Return ONLY the JSON array, nothing else."""
             # Each test case can be 1000-2000 tokens of JSON; use 2000 per example
             # as a safe estimate, capped at the model's maximum (65536).
             db_max_tokens = getattr(self, '_db_max_tokens', None) or getattr(provider, 'max_tokens', None) or getattr(getattr(provider, 'config', None), 'max_tokens', None)
-            per_example_tokens = 2000
-            estimated_tokens = num_examples * per_example_tokens
-            if db_max_tokens:
-                max_tokens_to_use = min(int(db_max_tokens), estimated_tokens)
+            if self.provider.lower() == "ollama":
+                # Local CPU inference slows down if num_predict floors at 16k; each JSON test case uses ~150-350 tokens.
+                estimated_tokens = max(1024, num_examples * 500)
+                max_tokens_to_use = min(int(db_max_tokens), estimated_tokens) if db_max_tokens else min(estimated_tokens, 8192)
             else:
-                max_tokens_to_use = max(estimated_tokens, 16384)
+                per_example_tokens = 2000
+                estimated_tokens = num_examples * per_example_tokens
+                if db_max_tokens:
+                    max_tokens_to_use = min(int(db_max_tokens), estimated_tokens)
+                else:
+                    max_tokens_to_use = max(estimated_tokens, 16384)
             max_tokens_to_use = min(max_tokens_to_use, 65536)  # hard cap
 
             config = LLMConfig(
@@ -960,7 +965,8 @@ Return ONLY the JSON array, nothing else."""
         scenario_distribution: Optional[Dict[str, float]] = None,
         task_id: Optional[str] = None,
         user_id: Optional[str] = None,
-        db: Optional[Any] = None
+        db: Optional[Any] = None,
+        progress_callback: Optional[Callable[[int, str, str], None]] = None,
     ) -> Dict[str, Any]:
         """
         Generate comprehensive, embedding-ready CSV dataset from approved template
@@ -984,6 +990,11 @@ Return ONLY the JSON array, nothing else."""
             self.user_id = user_id
         
         def update_progress(progress: int, message: str, step: str = None):
+            if progress_callback:
+                try:
+                    progress_callback(progress, message, step or "")
+                except Exception as e:
+                    logger.warning(f"Progress callback failed: {e}")
             if task_id:
                 try:
                     from app.services.dataset_task_manager import get_task_manager
@@ -1044,8 +1055,8 @@ Return ONLY the JSON array, nothing else."""
             import time
             start_time = time.time()
 
-            # 10 cases × ~1000 tokens keeps batches reliable within local timeouts & token limits
-            BATCH_SIZE = 10
+            # Keep batches small for local Ollama CPU inference so each call completes cleanly
+            BATCH_SIZE = 5 if self.provider.lower() == "ollama" else 10
             
             all_test_cases = []
             total_batches = (target_count + BATCH_SIZE - 1) // BATCH_SIZE 

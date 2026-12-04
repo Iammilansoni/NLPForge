@@ -226,6 +226,9 @@ export default function DatasetGeneratorPage() {
         withSession()
       )
       const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data?.detail || `Preview failed with HTTP ${response.status}`)
+      }
       setPreviewData(data)
       setCurrentPage(Math.floor(offset / pageSize))
     } catch (err) {
@@ -666,7 +669,7 @@ export default function DatasetGeneratorPage() {
       </section>
 
       {/* Main Content */}
-      <main className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
+      <div className="w-full max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
 
         <Tabs defaultValue="generate" className="w-full space-y-6" data-tour="dataset-tabs">
           <TabsList className="grid w-full sm:w-[400px] grid-cols-2 p-1 bg-muted/50 rounded-xl" data-tour="generate-dataset">
@@ -1350,7 +1353,7 @@ export default function DatasetGeneratorPage() {
           </DialogContent>
         </Dialog>
 
-      </main>
+      </div>
     </div>
   )
 }

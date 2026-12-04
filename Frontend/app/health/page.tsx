@@ -173,8 +173,8 @@ export default function HealthPage() {
             <div>
               <div className="text-xs text-muted-foreground mb-0.5">Uptime</div>
               <div className="font-mono font-medium">
-                {health?.checks?.application?.uptime_seconds
-                  ? formatUptime(health.checks.application.uptime_seconds)
+                {(health?.metrics?.uptime_seconds ?? health?.checks?.application?.uptime_seconds) != null
+                  ? formatUptime(Math.floor(health.metrics?.uptime_seconds ?? health.checks.application.uptime_seconds))
                   : '--'}
               </div>
             </div>
@@ -218,7 +218,7 @@ export default function HealthPage() {
         />
         <ServiceCard
           title="Redis"
-          description="Vector Store & Cache"
+          description="Rate Limit, Queue & Cache"
           status={health?.checks?.redis?.status || 'unknown'}
           icon={<Zap className="h-5 w-5" />}
           metrics={[
@@ -261,7 +261,7 @@ export default function HealthPage() {
           </div>
         </div>
 
-        {/* Rule Engine */}
+        {/* Semantic Pipeline & Runtime */}
         <div className="rounded-lg border bg-card overflow-hidden">
           <div className="px-4 py-3 border-b bg-muted/30">
             <div className="flex items-center gap-2">
@@ -269,53 +269,52 @@ export default function HealthPage() {
                 <Activity className="h-4 w-4 text-primary" />
               </div>
               <div>
-                <h3 className="text-sm font-medium">NLP Rule Engine</h3>
-                <p className="text-xs text-muted-foreground">Processing engine performance</p>
+                <h3 className="text-sm font-medium">Semantic Routing Pipeline</h3>
+                <p className="text-xs text-muted-foreground">Live retrieval and extraction configuration</p>
               </div>
             </div>
           </div>
           <div className="p-4">
             <div className="grid grid-cols-2 gap-3">
               <MetricTile
-                label="Total Parses"
-                value={health?.checks?.rule_engine?.total_parses || 0}
+                label="Total Requests"
+                value={health?.metrics?.total_requests ?? 0}
                 icon={<Hash className="h-3.5 w-3.5" />}
               />
               <MetricTile
-                label="Success Rate"
-                value={health?.checks?.rule_engine?.total_parses ?
-                  `${((health.checks.rule_engine.successful_parses || 0) / health.checks.rule_engine.total_parses * 100).toFixed(1)}%` :
-                  '0%'
-                }
+                label="Execution Mode"
+                value={health?.runtime?.execution_mode || 'local'}
                 icon={<TrendingUp className="h-3.5 w-3.5" />}
               />
               <MetricTile
-                label="Response Time"
-                value={`${health?.checks?.rule_engine?.response_time_ms?.toFixed(1) || '0'}ms`}
+                label="Vector Store"
+                value={health?.runtime?.vector_backend || 'pgvector'}
                 icon={<Timer className="h-3.5 w-3.5" />}
               />
               <MetricTile
-                label="Active Patterns"
-                value={health?.checks?.rule_engine?.active_patterns || 0}
+                label="Stage 1 Top-K"
+                value={health?.runtime?.stage1_top_k ?? 25}
                 icon={<Zap className="h-3.5 w-3.5" />}
               />
             </div>
 
             <div className="mt-3 pt-3 border-t flex items-center justify-between text-sm">
-              <span className="text-muted-foreground">Test Parse Status</span>
+              <span className="text-muted-foreground">
+                Embedder ({health?.runtime?.embedder?.model || 'default'})
+              </span>
               <span className={cn(
                 "font-medium flex items-center gap-1.5",
-                health?.checks?.rule_engine?.test_parse_successful ? 'text-success dark:text-success' : 'text-destructive dark:text-destructive'
+                health?.summary?.operational ? 'text-success dark:text-success' : 'text-destructive dark:text-destructive'
               )}>
-                {health?.checks?.rule_engine?.test_parse_successful ? (
+                {health?.summary?.operational ? (
                   <>
                     <CheckCircle2 className="h-3.5 w-3.5" />
-                    Passing
+                    Operational
                   </>
                 ) : (
                   <>
                     <XCircle className="h-3.5 w-3.5" />
-                    Failed
+                    Degraded
                   </>
                 )}
               </span>

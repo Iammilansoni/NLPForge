@@ -16,7 +16,7 @@ Usage from FastAPI (triggering):
 import os
 
 from celery import Celery
-from celery.signals import worker_ready
+from celery.signals import worker_process_init, worker_ready
 
 # ---------------------------------------------------------------------------
 # Redis connection — uses the same Redis instance already in docker-compose.
@@ -91,6 +91,14 @@ celery_app.conf.beat_schedule = {
         "schedule": MODEL_CATALOG_SYNC_MINUTES * 60,
     },
 }
+
+
+@worker_process_init.connect
+def _configure_worker_db(**_kwargs):
+    """Ensure forked Celery worker children never reuse pre-fork or closed-loop asyncpg connections."""
+    from app.core.postgres import use_null_pool
+
+    use_null_pool()
 
 
 @worker_ready.connect

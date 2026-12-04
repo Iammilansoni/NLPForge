@@ -243,7 +243,16 @@ const NavItem = ({ item, isActive, onClick }: NavItemProps) => {
 export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<TabValue>('profile')
   const queryClient = useQueryClient()
-  const { user, isLoading: authLoading } = useAuth()
+  const { user, isLoading: authLoading, refreshUser } = useAuth()
+
+  const currentDeviceLabel = typeof navigator !== 'undefined'
+    ? (() => {
+        const ua = navigator.userAgent
+        const browser = ua.includes('Edg') ? 'Edge' : ua.includes('Firefox') ? 'Firefox' : ua.includes('Chrome') ? 'Chrome' : ua.includes('Safari') ? 'Safari' : 'Browser'
+        const os = ua.includes('Windows') ? 'Windows' : ua.includes('Mac') ? 'macOS' : ua.includes('Linux') ? 'Linux' : 'Desktop'
+        return `${browser} on ${os}`
+      })()
+    : 'Current Browser'
 
   // Profile form state
   const [profileForm, setProfileForm] = useState({
@@ -515,12 +524,27 @@ export default function SettingsPage() {
               )}
             </div>
             <Button
-              disabled={profileForm.username === user.username || isProfileSaving}
-              onClick={() => {
-                toast({
-                  title: "Coming Soon",
-                  description: "Profile update functionality will be available soon.",
-                })
+              disabled={profileForm.username.trim() === (user.username || '') || profileForm.username.trim().length < 3 || isProfileSaving}
+              onClick={async () => {
+                const nextUsername = profileForm.username.trim()
+                setIsProfileSaving(true)
+                try {
+                  await authService.updateProfile(nextUsername)
+                  await refreshUser()
+                  toast({
+                    title: "Profile Updated",
+                    description: "Your profile changes have been saved.",
+                  })
+                } catch (err: any) {
+                  const detail = err?.response?.data?.detail || err?.message || "Could not update profile."
+                  toast({
+                    title: "Update Failed",
+                    description: detail,
+                    variant: "destructive",
+                  })
+                } finally {
+                  setIsProfileSaving(false)
+                }
               }}
               className="min-w-[140px] rounded-xl h-11"
             >
@@ -544,26 +568,26 @@ export default function SettingsPage() {
 
   const renderSecuritySection = () => (
     <div className="space-y-6">
-      {/* Security Stats - Placeholder */}
+      {/* Security Stats */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <StatsCard
-          title="Security Score"
-          value="Good"
-          subtitle="Password configured • Placeholder"
+          title="Auth Protection"
+          value="HttpOnly JWT"
+          subtitle="Bcrypt + cookie-based rotation"
           icon={Shield}
           gradient="from-success to-success"
         />
         <StatsCard
-          title="Last Login"
-          value="Current Session"
-          subtitle="Security stats coming soon"
+          title="Current Session"
+          value="Active"
+          subtitle={user?.is_expert ? "Expert & user access" : "Standard user access"}
           icon={Clock}
           gradient="from-info to-primary"
         />
         <StatsCard
-          title="Active Sessions"
-          value="—"
-          subtitle="Session tracking coming soon"
+          title="Device"
+          value={currentDeviceLabel}
+          subtitle="Authenticated browser session"
           icon={Monitor}
           gradient="from-primary to-brand-2"
         />
@@ -640,7 +664,7 @@ export default function SettingsPage() {
                     Active
                   </span>
                 </p>
-                <p className="text-sm text-muted-foreground">Chrome on Linux • Last active now</p>
+                <p className="text-sm text-muted-foreground">{currentDeviceLabel} • Last active now</p>
               </div>
             </div>
             <span className="text-xs text-muted-foreground">This device</span>
@@ -750,9 +774,9 @@ export default function SettingsPage() {
           </aside>
 
           {/* Main Content */}
-          <main className="flex-1 min-w-0">
+          <div className="flex-1 min-w-0">
             {renderContent()}
-          </main>
+          </div>
         </div>
       </div>
 
