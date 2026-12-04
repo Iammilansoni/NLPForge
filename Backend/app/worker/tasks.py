@@ -131,6 +131,39 @@ class NLPForgeTask(Task):
         self.update_state(state="PROGRESS", meta=meta)
 
 
+def _run_async_with_cleanup(coro_factory):
+    """Run an async worker coroutine inside an isolated loop and dispose any open connections."""
+    async def _runner():
+        from app.core import postgres
+
+        try:
+            return await coro_factory()
+        finally:
+            await postgres.engine.dispose()
+
+    return asyncio.run(_runner())
+
+
+def _mark_dataset_embedding_failed_sync(dataset_id: str, message: str) -> None:
+    """Persist failed embedding state synchronously if the async task crashed unexpectedly."""
+    from app.models.database_models import Dataset
+    from app.models.schemas.embedding_schemas import EmbeddingStatus
+
+    db = None
+    try:
+        db = get_sync_session()
+        ds = db.query(Dataset).filter(Dataset.dataset_id == uuid.UUID(dataset_id)).one_or_none()
+        if ds and ds.embedding_status == EmbeddingStatus.IN_PROGRESS:
+            ds.embedding_status = EmbeddingStatus.FAILED
+            ds.embedding_error = message[:500]
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Failed to record embedding error for dataset {dataset_id}: {exc}")
+    finally:
+        if db:
+            db.close()
+
+
 # ---------------------------------------------------------------------------
 # Dataset generation task
 # ---------------------------------------------------------------------------
@@ -179,8 +212,8 @@ def generate_dataset_task(self: NLPForgeTask, payload: Dict[str, Any]) -> Dict[s
     # Both async operations share one asyncio.run() call — avoids creating
     # and tearing down two separate event loops (and asyncpg pools) per task.
     try:
-        result = asyncio.run(
-            _run_generation_and_audit_async(
+        result = _run_async_with_cleanup(
+            lambda: _run_generation_and_audit_async(
                 task=self,
                 template_data=template_data,
                 num_examples=num_examples,
@@ -289,6 +322,7 @@ async def _run_generation_and_audit_async(
             task_id=None,
             user_id=user_id_str,
             db=db,
+            progress_callback=task.push_progress,
         )
 
     # Audit log runs in the SAME event loop — no second asyncio.run()
@@ -434,35 +468,30 @@ def sync_model_catalog_task(user_id: Optional[str] = None, provider: Optional[st
     scheduled full sync (every deployment and user credential); with a user id
     it refreshes that user's connections, e.g. right after they save one.
     """
-    return asyncio.run(_sync_model_catalog_async(user_id, provider))
+    return _run_async_with_cleanup(lambda: _sync_model_catalog_async(user_id, provider))
 
 
 async def _sync_model_catalog_async(user_id: Optional[str], provider: Optional[str]) -> Dict[str, Any]:
-    from app.core.postgres import AsyncSessionLocal, engine
+    from app.core.postgres import AsyncSessionLocal
     from app.services.model_catalog_service import sync_catalog
 
-    try:
-        async with AsyncSessionLocal() as db:
-            results = await sync_catalog(
-                db,
-                user_id=uuid.UUID(user_id) if user_id else None,
-                provider=provider,
-                include_global=user_id is None,
+    async with AsyncSessionLocal() as db:
+        results = await sync_catalog(
+            db,
+            user_id=uuid.UUID(user_id) if user_id else None,
+            provider=provider,
+            include_global=user_id is None,
+        )
+    summary = [r.to_dict() for r in results]
+    for r in summary:
+        if r["ok"]:
+            logger.info(
+                f"Model catalogue: {r['provider_label']} ({r['scope']}) {r['model_count']} models, "
+                f"+{r['added']} new, {r['deprecated']} deprecated, {r['retired']} retired, {r['deleted']} deleted"
             )
-        summary = [r.to_dict() for r in results]
-        for r in summary:
-            if r["ok"]:
-                logger.info(
-                    f"Model catalogue: {r['provider_label']} ({r['scope']}) {r['model_count']} models, "
-                    f"+{r['added']} new, {r['deprecated']} deprecated, {r['retired']} retired, {r['deleted']} deleted"
-                )
-            else:
-                logger.warning(f"Model catalogue: {r['provider_label']} ({r['scope']}) not synced: {r['error']}")
-        return {"results": summary}
-    finally:
-        # asyncio.run() closes this loop; pooled asyncpg connections bound to
-        # it would be unusable by the next task's loop.
-        await engine.dispose()
+        else:
+            logger.warning(f"Model catalogue: {r['provider_label']} ({r['scope']}) not synced: {r['error']}")
+    return {"results": summary}
 
 
 # ---------------------------------------------------------------------------
@@ -476,17 +505,18 @@ def embed_dataset_task(user_id: str, dataset_id: str) -> Dict[str, Any]:
     multi_model_embedding_service.queue_embedding after its checks passed;
     progress and errors are written to the dataset row the UI polls.
     """
-    return asyncio.run(_embed_dataset_async(user_id, dataset_id))
+    try:
+        return _run_async_with_cleanup(lambda: _embed_dataset_async(user_id, dataset_id))
+    except Exception as exc:
+        _mark_dataset_embedding_failed_sync(dataset_id, f"Embedding task failed unexpectedly: {exc}")
+        raise
 
 
 async def _embed_dataset_async(user_id: str, dataset_id: str) -> Dict[str, Any]:
-    from app.core.postgres import AsyncSessionLocal, engine
+    from app.core.postgres import AsyncSessionLocal
     from app.services.multi_model_embedding_service import get_multi_model_embedding_service
 
-    try:
-        async with AsyncSessionLocal() as db:
-            return await get_multi_model_embedding_service().embed_dataset(
-                db, uuid.UUID(user_id), uuid.UUID(dataset_id), force_reembed=True
-            )
-    finally:
-        await engine.dispose()
+    async with AsyncSessionLocal() as db:
+        return await get_multi_model_embedding_service().embed_dataset(
+            db, uuid.UUID(user_id), uuid.UUID(dataset_id), force_reembed=True
+        )

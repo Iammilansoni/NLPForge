@@ -26,6 +26,7 @@ from app.models.schemas.auth_schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
     GoogleAuthRequest,
+    ProfileUpdateRequest,
     PromoteExpertRequest,
     ResetPasswordRequest,
     UserCreate,
@@ -429,6 +430,42 @@ async def get_current_user_info(
     
     Requires authentication token
     """
+    return UserResponse.model_validate(current_user)
+
+
+@router.patch("/me", response_model=UserResponse)
+@limiter.limit("20/minute")
+async def update_current_user_profile(
+    request: Request,
+    profile_data: ProfileUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: AsyncSession = Depends(get_db),
+):
+    """Update the authenticated user's username."""
+    from sqlalchemy import select
+
+    if profile_data.username != current_user.user_name:
+        existing = (await db.execute(
+            select(User).where(User.user_name == profile_data.username, User.u_id != current_user.u_id)
+        )).scalar_one_or_none()
+        if existing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Username is already taken",
+            )
+        current_user.user_name = profile_data.username
+        await db.commit()
+        await db.refresh(current_user)
+        await log_audit_event(
+            db,
+            action="profile_updated",
+            user_id=current_user.u_id,
+            user_email=current_user.email,
+            ip_address=request.client.host if request.client else None,
+            resource_type="user",
+            resource_id=str(current_user.u_id),
+            detail=f"username={profile_data.username}",
+        )
     return UserResponse.model_validate(current_user)
 
 

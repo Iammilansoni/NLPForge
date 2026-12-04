@@ -88,6 +88,13 @@ class AuthService {
     return response.data;
   }
 
+  /** Update editable user profile fields (currently username). */
+  async updateProfile(username: string): Promise<User> {
+    const response = await apiClient.patch<User>('/api/v1/auth/me', { username });
+    this.setUser(response.data);
+    return response.data;
+  }
+
   async forgotPassword(data: ForgotPasswordRequest): Promise<{ message: string }> {
     const response = await apiClient.post('/api/v1/auth/forgot-password', data);
     return response.data;

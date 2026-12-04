@@ -1083,10 +1083,44 @@ async def embed_dataset_endpoint(
         raise HTTPException(status_code=400, detail=result)
     return result
 
+def _resolve_completed_task_csv(task_id: str, user_id: UUID, file_format: str = "csv") -> tuple[str, Optional[str]]:
+    """Return ``(file_path, dataset_id)`` for a completed upload or Celery generation task."""
+    from celery.result import AsyncResult
+
+    from app.worker.celery_app import celery_app
+
+    task = get_task_manager().get_task(task_id, user_id=user_id)
+    if task:
+        if task["status"] != "completed":
+            raise HTTPException(status_code=400, detail="Task not completed yet")
+        file_path = task.get("files", {}).get(file_format)
+        if not file_path or not os.path.exists(file_path):
+            raise HTTPException(status_code=404, detail="Dataset file not found")
+        return file_path, task.get("dataset_id")
+
+    if not task_owned_by(task_id, user_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    async_result = AsyncResult(task_id, app=celery_app)
+    state = async_result.state
+    if state == "FAILURE":
+        raise HTTPException(status_code=400, detail=str(async_result.result or "Task failed"))
+    if state != "SUCCESS":
+        raise HTTPException(status_code=400, detail="Task not completed yet")
+
+    result = async_result.info if isinstance(async_result.info, dict) else {}
+    if file_format != "csv":
+        raise HTTPException(status_code=404, detail="File not found")
+    file_path = result.get("csv_path")
+    if not file_path or not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Dataset file not found")
+    return file_path, result.get("dataset_id")
+
+
 @router.get("/preview/task/{task_id}")
 async def preview_dataset_by_task(
-    task_id: str, 
-    limit: int = 100, 
+    task_id: str,
+    limit: int = 100,
     offset: int = 0,
     current_user: User = Depends(get_current_user)
 ):
@@ -1097,20 +1131,8 @@ async def preview_dataset_by_task(
     
     Note: Use /preview/file/{filename} for direct file preview
     """
-    task_manager = get_task_manager()
-    # Pass user_id for ownership check
-    task = task_manager.get_task(task_id, user_id=current_user.u_id)
-    
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
-    if task["status"] != "completed":
-        raise HTTPException(status_code=400, detail="Task not completed yet")
-    
-    csv_path = task.get("files", {}).get("csv")
-    if not csv_path or not os.path.exists(csv_path):
-        raise HTTPException(status_code=404, detail="Dataset file not found")
-    
+    csv_path, dataset_id = _resolve_completed_task_csv(task_id, current_user.u_id, file_format="csv")
+
     try:
         import json
 
@@ -1118,7 +1140,7 @@ async def preview_dataset_by_task(
         df = pd.read_csv(csv_path)
         
         total = len(df)
-        showing = min(limit, total - offset)
+        showing = max(0, min(limit, total - offset))
         
         records = []
         for idx in range(offset, min(offset + limit, total)):
@@ -1140,12 +1162,14 @@ async def preview_dataset_by_task(
                         definition = str(row.get('response', ''))
                 
                 record = {
-                    "api": str(row.get('api', '')),
+                    "api": str(row.get('api', row.get('api_name', ''))),
                     "endpoint": str(row.get('endpoint', '')),
                     "nl_input": str(row.get('query', '')),
                     "definition_of_api": definition,
-                    "paraphrase_type": "user_uploaded" if 'paraphrase_type' not in df.columns else str(row.get('paraphrase_type', '')),
-                    "embedding_model": "BAAI/bge-small-en-v1.5"
+                    "paraphrase_type": str(
+                        row.get('paraphrase_type', row.get('test_category', 'user_uploaded'))
+                    ),
+                    "embedding_model": str(row.get('embedding_model', 'pending')),
                 }
                 records.append(record)
             except Exception as row_error:
@@ -1157,7 +1181,7 @@ async def preview_dataset_by_task(
     
     return {
         "task_id": task_id,
-        "dataset_id": task.get("dataset_id"),
+        "dataset_id": dataset_id,
         "total_records": total,
         "showing": showing,
         "offset": offset,
@@ -1169,7 +1193,7 @@ async def preview_dataset_by_task(
 
 @router.get("/download/{task_id}/{format}")
 async def download_dataset(
-    task_id: str, 
+    task_id: str,
     format: str,
     current_user: User = Depends(get_current_user)
 ):
@@ -1178,23 +1202,11 @@ async def download_dataset(
     
     AUTHENTICATION REQUIRED - Only allows download if owned by current user
     """
-    task_manager = get_task_manager()
-    # Pass user_id for ownership check
-    task = task_manager.get_task(task_id, user_id=current_user.u_id)
-    
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
-    if task["status"] != "completed":
-        raise HTTPException(status_code=400, detail="Task not completed yet")
-    
-    file_path = task.get("files", {}).get(format)
-    if not file_path or not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="File not found")
-    
+    file_path, _ = _resolve_completed_task_csv(task_id, current_user.u_id, file_format=format)
+
     media_type = "text/csv"  # Only CSV format supported
     filename = os.path.basename(file_path)
-    
+
     return FileResponse(file_path, media_type=media_type, filename=filename)
 
 

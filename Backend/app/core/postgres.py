@@ -3,9 +3,10 @@
 import os
 
 from dotenv import load_dotenv
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.core.logger import logger
 
@@ -28,25 +29,53 @@ if not DATABASE_URL:
 # SQLite (used in CI/testing) doesn't support PostgreSQL pool/connect args
 _is_sqlite = DATABASE_URL.startswith("sqlite")
 
-if _is_sqlite:
-    engine = create_async_engine(
-        DATABASE_URL,
+def _create_async_db_engine(*, null_pool: bool = False):
+    if _is_sqlite:
+        return create_async_engine(
+            DATABASE_URL,
+            echo=False,
+            poolclass=StaticPool,
+            connect_args={"check_same_thread": False},
+        )
+    common = dict(
         echo=False,
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
+        connect_args={"timeout": 10, "command_timeout": 60, "server_settings": {"application_name": "nlpforge_enterprise"}},
     )
-else:
-    engine = create_async_engine(
+    if null_pool:
+        return create_async_engine(DATABASE_URL, poolclass=NullPool, **common)
+    return create_async_engine(
         DATABASE_URL,
-        echo=False,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=10,
         pool_timeout=30,
-        connect_args={"timeout": 10, "command_timeout": 60, "server_settings": {"application_name": "nlpforge_enterprise"}},
+        **common,
     )
 
+
+engine = _create_async_db_engine()
+
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+
+def use_null_pool() -> None:
+    """Switch the shared AsyncEngine to NullPool for prefork Celery workers.
+
+    Each Celery task runs via ``asyncio.run()``, which closes its event loop on
+    exit. Reusing pooled asyncpg connections across event loops causes
+    ``RuntimeError: Event loop is closed``. NullPool closes physical connections
+    when sessions exit, and configuring the existing sessionmaker keeps all
+    module-level imports bound to the updated engine.
+    """
+    global engine
+    try:
+        engine.sync_engine.dispose()
+    except Exception:
+        pass
+    engine = _create_async_db_engine(null_pool=True)
+    AsyncSessionLocal.configure(bind=engine)
+    if "db_manager" in globals():
+        db_manager.engine = engine
 
 class Base(DeclarativeBase):
     """Base class for all SQLAlchemy models"""
@@ -58,6 +87,9 @@ async def get_db():
         try:
             yield session
             await session.commit()
+        except HTTPException:
+            await session.rollback()
+            raise
         except Exception as e:
             await session.rollback()
             logger.error(f"Database session error: {e}")

@@ -148,3 +148,16 @@ class VerifyEmailRequest(BaseModel):
 class RefreshTokenRequest(BaseModel):
     """Refresh token request"""
     refresh_token: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    """Authenticated user profile update request"""
+    username: str = Field(..., min_length=3, max_length=50)
+
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Username must be at least 3 characters")
+        return cleaned

@@ -12,9 +12,11 @@ inner-to-outer for responses):
 """
 
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import psutil
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -448,10 +450,78 @@ def create_app() -> FastAPI:
 
     @health_router.get("/health")
     async def health_check():
-        """Comprehensive health check endpoint."""
+        """Comprehensive health check endpoint with live PostgreSQL, Redis, and system telemetry."""
+        probe_start = time.perf_counter()
         uptime = (datetime.now(timezone.utc) - app.state.startup_time).total_seconds()
-        db_ok  = app.state.postgres_connected
-        rd_ok  = app.state.redis_connected
+
+        # Live PostgreSQL probe
+        db_ok = False
+        db_err = app.state.postgres_error
+        db_latency_ms = 0.0
+        db_pool = None
+        try:
+            from sqlalchemy import text
+
+            from app.core.postgres import AsyncSessionLocal, engine
+
+            db_t0 = time.perf_counter()
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+            db_latency_ms = round((time.perf_counter() - db_t0) * 1000, 2)
+            db_ok = True
+            db_err = None
+            if hasattr(engine.pool, "size") and hasattr(engine.pool, "checkedout"):
+                db_pool = f"{engine.pool.checkedout()}/{engine.pool.size()}"
+        except Exception as exc:  # noqa: BLE001
+            db_err = str(exc)
+
+        app.state.postgres_connected = db_ok
+        app.state.postgres_error = db_err
+
+        # Live Redis probe
+        rd_ok = False
+        rd_err = app.state.redis_error
+        rd_latency_ms = 0.0
+        rd_memory = None
+        try:
+            import redis.asyncio as aioredis
+
+            rd_t0 = time.perf_counter()
+            rd_client = aioredis.Redis(
+                host=REDIS_HOST,
+                port=REDIS_PORT,
+                password=REDIS_PASSWORD,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            try:
+                await rd_client.ping()
+                rd_latency_ms = round((time.perf_counter() - rd_t0) * 1000, 2)
+                info = await rd_client.info("memory")
+                rd_memory = info.get("used_memory_human")
+                rd_ok = True
+                rd_err = None
+            finally:
+                await rd_client.close()
+        except Exception as exc:  # noqa: BLE001
+            rd_err = str(exc)
+
+        app.state.redis_connected = rd_ok
+        app.state.redis_error = rd_err
+
+        # Host / container system metrics
+        vm = psutil.virtual_memory()
+        cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+        system_info = {
+            "process_id": os.getpid(),
+            "cpu": {"usage_percent": cpu_pct},
+            "memory": {
+                "usage_percent": round(vm.percent, 1),
+                "available_mb": round(vm.available / (1024 * 1024)),
+                "total_mb": round(vm.total / (1024 * 1024)),
+            },
+        }
 
         overall = "healthy" if db_ok and rd_ok else ("degraded" if db_ok else "unhealthy")
         from app.core.runtime import runtime_info
@@ -460,6 +530,8 @@ def create_app() -> FastAPI:
         except Exception as exc:  # noqa: BLE001
             runtime = {"error": str(exc)}
         runtime["rls_enforced"] = getattr(app.state, "rls_enforced", None)
+        total_duration_ms = round((time.perf_counter() - probe_start) * 1000, 2)
+
         return {
             "status": overall,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -467,16 +539,23 @@ def create_app() -> FastAPI:
             "environment": settings.environment,
             "runtime": runtime,
             "checks": {
+                "health_check": {"duration_ms": total_duration_ms},
+                "application": {"uptime_seconds": int(uptime)},
+                "system": system_info,
                 "database": {
                     "status": "healthy" if db_ok else "unhealthy",
                     "message": "PostgreSQL operational" if db_ok else "PostgreSQL unavailable",
-                    "error": app.state.postgres_error if not db_ok else None,
+                    "error": db_err if not db_ok else None,
+                    "response_time_ms": db_latency_ms,
+                    "connection_pool": db_pool,
                     "critical": True,
                 },
                 "redis": {
                     "status": "healthy" if rd_ok else "degraded",
                     "message": "Redis operational" if rd_ok else "Redis unavailable",
-                    "error": app.state.redis_error if not rd_ok else None,
+                    "error": rd_err if not rd_ok else None,
+                    "response_time_ms": rd_latency_ms,
+                    "used_memory": rd_memory,
                     "critical": False,
                 },
             },
@@ -539,11 +618,15 @@ def create_app() -> FastAPI:
     # ── WebSocket: system log stream ──────────────────────────────────────
     @app.websocket("/ws/system-logs")
     async def websocket_endpoint(websocket: WebSocket, token: str = None):
+        from app.core.cookie_config import ACCESS_TOKEN_COOKIE
         from app.core.log_manager import log_manager
+        from app.core.token_denylist import is_token_revoked
         from app.services.auth_service import AuthService
 
+        auth_token = token or websocket.cookies.get(ACCESS_TOKEN_COOKIE)
+
         logger.debug("WebSocket connection attempt", extra={"extra": {
-            "event_name": "ws_connect_attempt", "token_present": bool(token),
+            "event_name": "ws_connect_attempt", "token_present": bool(auth_token),
         }})
 
         try:
@@ -552,8 +635,8 @@ def create_app() -> FastAPI:
             logger.error(f"WebSocket accept failed: {exc}")
             return
 
-        if not token:
-            logger.warning("WebSocket rejected — no token provided")
+        if not auth_token:
+            logger.warning("WebSocket rejected — no token or session cookie provided")
             try:
                 await websocket.send_json({"error": "Authentication required", "detail": "Token is required"})
                 await websocket.close(code=4001)
@@ -561,8 +644,8 @@ def create_app() -> FastAPI:
                 pass
             return
 
-        payload = AuthService.decode_token(token)
-        if not payload:
+        payload = AuthService.decode_token(auth_token)
+        if not payload or payload.get("type") != "access":
             logger.warning("WebSocket token verification failed")
             try:
                 await websocket.send_json({"error": "Authentication failed", "detail": "Invalid or expired token"})
@@ -570,6 +653,17 @@ def create_app() -> FastAPI:
             except Exception:
                 pass
             return
+
+        jti = payload.get("jti")
+        if jti and await is_token_revoked(jti):
+            logger.warning("WebSocket rejected — revoked token")
+            try:
+                await websocket.send_json({"error": "Authentication failed", "detail": "Session revoked"})
+                await websocket.close(code=4001)
+            except Exception:
+                pass
+            return
+
         user_id = payload.get("sub")
 
         if not user_id:
