@@ -25,7 +25,6 @@ For manual span creation (coarse-grained timing):
     finish_span(span_id, success=True)
 """
 
-import os
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -187,19 +186,18 @@ class TracingMiddleware(BaseHTTPMiddleware):
         tok_uid  = user_id_ctx.set(None)
         try:
             from app.core.cookie_config import ACCESS_TOKEN_COOKIE
-            from app.core.security import verify_token
+            from app.services.auth_service import AuthService
 
             auth_header = request.headers.get("Authorization", "")
-            jwt_token = None
-            if auth_header.startswith("Bearer "):
-                jwt_token = auth_header[7:]
+            jwt_token = auth_header[7:] if auth_header.startswith("Bearer ") else None
             if not jwt_token:
                 jwt_token = request.cookies.get(ACCESS_TOKEN_COOKIE)
             if jwt_token:
-                payload = verify_token(jwt_token)
-                uid = payload.get("sub") or payload.get("user_id")
-                if uid:
-                    user_id_ctx.set(str(uid))
+                payload = AuthService.decode_token(jwt_token)
+                if payload:
+                    uid = payload.get("sub") or payload.get("user_id")
+                    if uid:
+                        user_id_ctx.set(str(uid))
         except Exception:
             pass  # Anonymous request — no user_id needed
 
