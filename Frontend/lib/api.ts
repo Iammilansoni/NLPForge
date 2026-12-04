@@ -70,7 +70,12 @@ class ApiClient {
         throw { ...errorData, status: response.status };
       }
 
-      return await response.json();
+      if (response.status === 204 || response.headers.get('content-length') === '0') {
+        return undefined as T;
+      }
+
+      const text = await response.text();
+      return (text ? JSON.parse(text) : undefined) as T;
     } catch (error) {
       if (error && typeof error === 'object' && 'status' in error) throw error;
       throw {
