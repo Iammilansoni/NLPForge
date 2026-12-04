@@ -28,26 +28,3 @@ def validate_template_parameters(parameters: List[Dict], values: Dict) -> None:
         
         if is_required and param_name not in values:
             raise ValueError(f"Required parameter '{param_name}' is missing")
-
-
-def validate_generation_parameters(parameters: Dict) -> Dict:
-    """
-    Validate and normalize generation parameters.
-    
-    Args:
-        parameters: Raw generation parameters
-        
-    Returns:
-        Validated and normalized parameters
-    """
-    validated = {
-        "num_samples": min(max(int(parameters.get("num_samples", 50)), 5), 500),
-        "user_prompt": str(parameters.get("user_prompt", "")),
-        "focus_areas": parameters.get("focus_areas", []),
-        "scenario_distribution": parameters.get("scenario_distribution", {
-            "valid": 0.70,
-            "edge": 0.20,
-            "extreme": 0.10
-        })
-    }
-    return validated
