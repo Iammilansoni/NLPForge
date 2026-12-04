@@ -19,6 +19,7 @@ alembic==1.13.0  # Database migrations
 redis==4.6.0  # Redis client
 redis[hiredis]==4.6.0  # Redis with C parser for performance
 celery[redis]==5.3.6   # Distributed task queue (broker + result backend via Redis)
+kombu>=5.3.4,<5.6.0  # kombu 5.6+/5.7 requires redis>=6.1 while celery[redis] 5.3.6 uses redis 4.6.0
 
 # Authentication and Security
 python-jose[cryptography]==3.3.0  # JWT tokens
