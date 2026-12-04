@@ -41,6 +41,22 @@ def get_service(db: AsyncSession = Depends(get_db)) -> LLMConfigService:
     return LLMConfigService(db)
 
 
+async def _get_owned_config(service: LLMConfigService, config_id: UUID, user_id: UUID):
+    """Fetch a provider config or raise 404/403 if missing or not owned by user."""
+    config = await service.get_config(config_id)
+    if not config:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Configuration not found",
+        )
+    if config.u_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+    return config
+
+
 def refresh_model_catalog(user_id: UUID) -> None:
     """Re-list this user's providers in the background after a connection changes."""
     try:
@@ -120,20 +136,7 @@ async def get_config(
     service: LLMConfigService = Depends(get_service),
 ):
     """Get a specific LLM provider configuration."""
-    config = await service.get_config(config_id)
-    
-    if not config:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Configuration not found",
-        )
-    
-    if config.u_id != current_user.u_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-    
+    config = await _get_owned_config(service, config_id, current_user.u_id)
     return service.to_response(config)
 
 
@@ -184,20 +187,8 @@ async def update_config(
     Provide only the fields you want to update.
     If api_key is provided, it will be re-encrypted.
     """
-    # Verify ownership
-    existing = await service.get_config(config_id)
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Configuration not found",
-        )
-    
-    if existing.u_id != current_user.u_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-    
+    await _get_owned_config(service, config_id, current_user.u_id)
+
     try:
         config = await service.update_config(config_id, data)
         refresh_model_catalog(current_user.u_id)
@@ -216,20 +207,8 @@ async def delete_config(
     service: LLMConfigService = Depends(get_service),
 ):
     """Delete an LLM provider configuration."""
-    # Verify ownership
-    existing = await service.get_config(config_id)
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Configuration not found",
-        )
-    
-    if existing.u_id != current_user.u_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-    
+    await _get_owned_config(service, config_id, current_user.u_id)
+
     await service.delete_config(config_id)
     refresh_model_catalog(current_user.u_id)
     return {"message": "Configuration deleted successfully"}
@@ -277,20 +256,8 @@ async def test_connection(
     
     Results are stored on the configuration.
     """
-    # Verify ownership
-    existing = await service.get_config(config_id)
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Configuration not found",
-        )
-    
-    if existing.u_id != current_user.u_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-    
+    await _get_owned_config(service, config_id, current_user.u_id)
+
     result = await service.test_connection(config_id)
     
     return {

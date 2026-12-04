@@ -9,6 +9,7 @@ Endpoints:
 Multi-tenant isolation: Users can only access their own audit logs
 """
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from uuid import UUID
@@ -24,6 +25,28 @@ from app.core.postgres import get_db
 from app.models.database_models import AuditLog, User
 
 router = APIRouter(prefix="/audit", tags=["Audit Logs"])
+
+
+def _to_audit_response(log: AuditLog) -> "AuditLogResponse":
+    return AuditLogResponse(
+        log_id=str(log.log_id),
+        user_id=str(log.user_id),
+        action=log.action,
+        resource_type=log.resource_type,
+        resource_id=str(log.resource_id) if log.resource_id else None,
+        ip_address=log.ip_address,
+        user_agent=log.user_agent,
+        endpoint=log.endpoint,
+        changes=log.changes,
+        metadata=log.metadata_,
+        success=bool(log.success),
+        error_message=log.error_message,
+        created_at=log.created_at,
+    )
+
+
+def _naive_utc(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
 # ============= SCHEMAS =============
@@ -158,18 +181,15 @@ async def get_audit_logs(
             query = query.where(AuditLog.resource_type == resource_type)
             count_query = count_query.where(AuditLog.resource_type == resource_type)
         
-        # Normalize timezone-aware dates to timezone-naive UTC for PostgreSQL
         if start_date:
-            if start_date.tzinfo is not None:
-                start_date = start_date.astimezone(timezone.utc).replace(tzinfo=None)
-            query = query.where(AuditLog.created_at >= start_date)
-            count_query = count_query.where(AuditLog.created_at >= start_date)
-        
+            naive_start = _naive_utc(start_date)
+            query = query.where(AuditLog.created_at >= naive_start)
+            count_query = count_query.where(AuditLog.created_at >= naive_start)
+
         if end_date:
-            if end_date.tzinfo is not None:
-                end_date = end_date.astimezone(timezone.utc).replace(tzinfo=None)
-            query = query.where(AuditLog.created_at <= end_date)
-            count_query = count_query.where(AuditLog.created_at <= end_date)
+            naive_end = _naive_utc(end_date)
+            query = query.where(AuditLog.created_at <= naive_end)
+            count_query = count_query.where(AuditLog.created_at <= naive_end)
         
         if success_only is not None:
             success_value = 1 if success_only else 0
@@ -189,25 +209,7 @@ async def get_audit_logs(
         result = await db.execute(query)
         logs = result.scalars().all()
         
-        # Convert to response format
-        log_responses = [
-            AuditLogResponse(
-                log_id=str(log.log_id),
-                user_id=str(log.user_id),
-                action=log.action,
-                resource_type=log.resource_type,
-                resource_id=str(log.resource_id) if log.resource_id else None,
-                ip_address=log.ip_address,
-                user_agent=log.user_agent,
-                endpoint=log.endpoint,
-                changes=log.changes,
-                metadata=log.metadata_,
-                success=bool(log.success),
-                error_message=log.error_message,
-                created_at=log.created_at
-            )
-            for log in logs
-        ]
+        log_responses = [_to_audit_response(log) for log in logs]
         
         logger.info(f"Retrieved {len(log_responses)}/{total} audit logs for user {current_user.u_id}")
         
@@ -251,22 +253,8 @@ async def get_audit_log(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Audit log not found"
             )
-        
-        return AuditLogResponse(
-            log_id=str(log.log_id),
-            user_id=str(log.user_id),
-            action=log.action,
-            resource_type=log.resource_type,
-            resource_id=str(log.resource_id) if log.resource_id else None,
-            ip_address=log.ip_address,
-            user_agent=log.user_agent,
-            endpoint=log.endpoint,
-            changes=log.changes,
-            metadata=log.metadata_,
-            success=bool(log.success),
-            error_message=log.error_message,
-            created_at=log.created_at
-        )
+
+        return _to_audit_response(log)
     
     except HTTPException:
         raise
@@ -310,42 +298,15 @@ async def get_audit_stats(
         total_actions = len(logs)
         successful_actions = sum(1 for log in logs if log.success == 1)
         failed_actions = total_actions - successful_actions
-        
-        # Actions by type
-        actions_by_type = {}
-        for log in logs:
-            actions_by_type[log.action] = actions_by_type.get(log.action, 0) + 1
-        
-        # Resources by type
-        resources_by_type = {}
-        for log in logs:
-            resources_by_type[log.resource_type] = resources_by_type.get(log.resource_type, 0) + 1
-        
+        actions_by_type = dict(Counter(log.action for log in logs))
+        resources_by_type = dict(Counter(log.resource_type for log in logs))
+
         # Recent activity (last 10)
         recent_query = select(AuditLog).where(
             AuditLog.user_id == current_user.u_id
         ).order_by(AuditLog.created_at.desc()).limit(10)
         recent_result = await db.execute(recent_query)
-        recent_logs = recent_result.scalars().all()
-        
-        recent_activity = [
-            AuditLogResponse(
-                log_id=str(log.log_id),
-                user_id=str(log.user_id),
-                action=log.action,
-                resource_type=log.resource_type,
-                resource_id=str(log.resource_id) if log.resource_id else None,
-                ip_address=log.ip_address,
-                user_agent=log.user_agent,
-                endpoint=log.endpoint,
-                changes=log.changes,
-                metadata=log.metadata_,
-                success=bool(log.success),
-                error_message=log.error_message,
-                created_at=log.created_at
-            )
-            for log in recent_logs
-        ]
+        recent_activity = [_to_audit_response(log) for log in recent_result.scalars().all()]
         
         logger.info(f"Retrieved audit stats for user {current_user.u_id}: {total_actions} actions in last {days} days")
         
