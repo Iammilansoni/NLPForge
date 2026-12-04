@@ -28,8 +28,6 @@ from app.llm.providers.base import (
     AuthenticationError,
     BaseLLMProvider,
     ConnectionTestResult,
-    ContextLengthError,
-    InvalidRequestError,
     LLMConfig,
     LLMResponse,
     ModelNotFoundError,
@@ -116,12 +114,7 @@ class GrokProvider(BaseLLMProvider):
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client"""
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.effective_base_url,
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._client
+        return await self._get_http_client()
     
     def _build_messages(
         self,
@@ -341,48 +334,12 @@ class GrokProvider(BaseLLMProvider):
 
     def _handle_error_response(self, response: httpx.Response):
         """Parse and raise appropriate exception for error responses"""
-        try:
-            error_data = response.json()
-            error_msg = error_data.get("error", {}).get("message", str(error_data))
-            error_code = error_data.get("error", {}).get("code", "unknown")
-        except Exception:
-            error_msg = response.text or f"HTTP {response.status_code}"
-            error_code = "unknown"
-        
-        status_code = response.status_code
-        
-        if status_code == 401:
-            raise AuthenticationError(f"Invalid xAI API key: {error_msg}")
-        elif status_code == 403:
-            raise AuthenticationError(f"Access denied: {error_msg}")
-        elif status_code == 404:
-            raise ModelNotFoundError(f"Model not found: {error_msg}")
-        elif status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            retry_seconds = None
-            if retry_after:
-                try:
-                    retry_seconds = float(retry_after)
-                except ValueError:
-                    pass  # Retry-After may be a date string, ignore
-            raise RateLimitError(
-                f"Rate limit exceeded: {error_msg}",
-                retry_after=retry_seconds
-            )
-        elif status_code == 400:
-            # Check for specific error types
-            if "context" in error_msg.lower() or "length" in error_msg.lower() or "tokens" in error_msg.lower():
-                raise ContextLengthError(error_msg)
-            elif error_code == "invalid_request_error":
-                raise InvalidRequestError(error_msg)
-            raise InvalidRequestError(error_msg)
-        elif status_code in (500, 502, 503, 504):
-            raise TransientError(f"Grok server error ({status_code}): {error_msg}")
-        elif status_code == 529:
-            # Overloaded
-            raise TransientError(f"Grok service overloaded: {error_msg}")
-        else:
-            raise ProviderError(f"Grok error ({status_code}): {error_msg}")
+        self._raise_http_error(
+            response,
+            provider_label="Grok",
+            auth_401_prefix="Invalid xAI API key",
+            overloaded_status=529,
+        )
     
     async def test_connection(self) -> ConnectionTestResult:
         """Test Grok API connectivity."""
@@ -425,22 +382,3 @@ class GrokProvider(BaseLLMProvider):
                 message=f"Connection failed: {e}",
                 error_code="CONNECTION_ERROR",
             )
-    
-    async def _async_sleep(self, seconds: float):
-        """Async sleep helper for retries"""
-        import asyncio
-        await asyncio.sleep(seconds)
-    
-    async def close(self):
-        """Close the HTTP client"""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
-    
-    async def __aenter__(self):
-        """Async context manager entry"""
-        return self
-    
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Async context manager exit"""
-        await self.close()

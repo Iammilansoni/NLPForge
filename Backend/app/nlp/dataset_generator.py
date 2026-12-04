@@ -14,7 +14,6 @@ Features:
 import asyncio
 import csv
 import json
-import math
 import os
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -530,18 +529,21 @@ Return ONLY the JSON array, nothing else."""
         if "notes" not in test_case:
             test_case["notes"] = ""
         
-        # Add intent_type based on HTTP method if missing
-        if "intent_type" not in test_case or not test_case.get("intent_type"):
-            from app.services.intent_classification_service import get_intent_from_method
-            method = test_case.get("method", template_data.get("method", "POST"))
-            test_case["intent_type"] = get_intent_from_method(method)
-        
-        # Validate intent_type
+        # Add intent_type based on HTTP method if missing or invalid
+        method_intent = {
+            "POST": "create",
+            "GET": "read",
+            "PUT": "update",
+            "PATCH": "update",
+            "DELETE": "delete",
+        }
         valid_intents = ["create", "read", "update", "delete", "query", "unknown"]
-        if test_case.get("intent_type", "").lower() not in valid_intents:
-            from app.services.intent_classification_service import get_intent_from_method
-            method = test_case.get("method", "POST")
-            test_case["intent_type"] = get_intent_from_method(method)
+        if (
+            not isinstance(test_case.get("intent_type"), str)
+            or test_case["intent_type"].lower() not in valid_intents
+        ):
+            method = test_case.get("method", template_data.get("method", "POST"))
+            test_case["intent_type"] = method_intent.get(method.upper(), "query") if method else "unknown"
         
         # Add confidence_score if missing (default 0.85 for valid, 0.7 for edge, 0.6 for extreme)
         if "confidence_score" not in test_case:
@@ -936,6 +938,19 @@ Return ONLY the JSON array, nothing else."""
         
         raise ValueError("Gemini failed after all retries. Check your API key and quota.")
 
+    def _save_debug_response(self, header: str, content: str) -> None:
+        """Best-effort dump of unparseable LLM output for post-mortem debugging."""
+        debug_file = os.path.join(
+            self.datasets_dir,
+            f"debug_response_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+        )
+        try:
+            with open(debug_file, "w", encoding="utf-8") as f:
+                f.write(f"{header}\n\n{content}")
+            logger.error(f"Saved debug response to: {debug_file}")
+        except OSError as file_error:
+            logger.debug(f"Could not save debug file: {file_error}")
+
     async def generate_dataset_from_template(
         self,
         template_data: Dict[str, Any],
@@ -1029,15 +1044,8 @@ Return ONLY the JSON array, nothing else."""
             import time
             start_time = time.time()
 
-            # Adapt batch size to provider: local models (Ollama) need smaller batches
-            # to avoid timeouts and produce higher quality output
-            if self.provider.lower() == "ollama":
-                BATCH_SIZE = 10  # Smaller batches for local inference (avoids timeouts)
-            elif self.provider.lower() in ("gemini", "openai", "anthropic", "google"):
-                BATCH_SIZE = 10  # Keep batches small — each test case can be 500-1500 tokens;
-                                 # 10 cases × ~1000 tokens = ~10k tokens, safe within model limits
-            else:
-                BATCH_SIZE = 10  # Default conservative batch size
+            # 10 cases × ~1000 tokens keeps batches reliable within local timeouts & token limits
+            BATCH_SIZE = 10
             
             all_test_cases = []
             total_batches = (target_count + BATCH_SIZE - 1) // BATCH_SIZE 
@@ -1077,16 +1085,9 @@ Return ONLY the JSON array, nothing else."""
                     batch_test_cases = self._extract_json_from_response(response_text)
                 except Exception as extract_error:
                     logger.error(f"JSON extraction failed for batch {batch_num + 1}: {extract_error}")
-                    debug_file = os.path.join(self.datasets_dir, f"debug_response_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
-                    try:
-                        with open(debug_file, 'w', encoding='utf-8') as f:
-                            f.write(f"Batch {batch_num + 1} Error: {extract_error}\n\n")
-                            f.write(f"Response text:\n{response_text}")
-                        logger.error(f"Saved debug response to: {debug_file}")
-                    except OSError as file_error:
-                        logger.debug(f"Could not save debug file: {file_error}")
-                    continue  
-                
+                    self._save_debug_response(f"Batch {batch_num + 1} Error: {extract_error}", response_text)
+                    continue
+
                 if batch_test_cases:
                     all_test_cases.extend(batch_test_cases)
                     logger.info(f"Batch {batch_num + 1}: Got {len(batch_test_cases)} test cases (total: {len(all_test_cases)})")
@@ -1095,17 +1096,7 @@ Return ONLY the JSON array, nothing else."""
                         await asyncio.sleep(1)
                 else:
                     logger.warning(f"Batch {batch_num + 1}: No test cases extracted")
-                    debug_file = os.path.join(self.datasets_dir, f"debug_response_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
-                    try:
-                        with open(debug_file, 'w', encoding='utf-8') as f:
-                            f.write("="*80 + "\n")
-                            f.write(f"BATCH {batch_num + 1} - {self.provider.upper()} RESPONSE DEBUG DUMP\n")
-                            f.write("="*80 + "\n\n")
-                            f.write("Full Response:\n")
-                            f.write(response_text)
-                        logger.error(f"Saved debug response to: {debug_file}")
-                    except OSError as file_error:
-                        logger.debug(f"Could not save debug file: {file_error}")
+                    self._save_debug_response(f"Batch {batch_num + 1} ({self.provider.upper()}) empty parse", response_text)
 
             elapsed = time.time() - start_time
             test_cases = all_test_cases

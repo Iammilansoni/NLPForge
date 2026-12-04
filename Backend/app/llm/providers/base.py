@@ -15,6 +15,7 @@ Architecture:
 """
 
 import asyncio
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
@@ -417,6 +418,97 @@ class BaseLLMProvider(ABC):
             f"tokens={response.total_tokens}, "
             f"finish={response.finish_reason}"
         )
+
+    async def _async_sleep(self, seconds: float) -> None:
+        """Async sleep helper for retries (patchable in unit tests)."""
+        await asyncio.sleep(seconds)
+
+    async def _get_http_client(
+        self,
+        *,
+        base_url: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ):
+        """Return a lazy-initialized httpx.AsyncClient shared across calls."""
+        import httpx
+
+        if self._client is None or self._client.is_closed:
+            kwargs: Dict[str, Any] = {
+                "base_url": base_url or self.effective_base_url,
+                "timeout": httpx.Timeout(self.timeout),
+            }
+            if headers is not None:
+                kwargs["headers"] = headers
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    @staticmethod
+    def _parse_retry_after(response) -> Optional[float]:
+        raw = response.headers.get("Retry-After")
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _extract_error_message(response, raw_text: Optional[str] = None) -> str:
+        try:
+            data = json.loads(raw_text) if raw_text is not None else response.json()
+            err = data.get("error", data)
+            if isinstance(err, dict):
+                return err.get("message") or str(err)
+            return str(err)
+        except Exception:
+            return raw_text or getattr(response, "text", None) or f"HTTP {response.status_code}"
+
+    def _raise_http_error(
+        self,
+        response,
+        *,
+        provider_label: str,
+        auth_401_prefix: str = "Invalid API key",
+        not_found_label: str = "Model not found",
+        overloaded_status: Optional[int] = None,
+        error_msg: Optional[str] = None,
+    ) -> None:
+        """Map non-200 HTTP responses to typed ProviderError subclasses."""
+        if error_msg is None:
+            error_msg = self._extract_error_message(response)
+        status_code = response.status_code
+        if status_code == 401:
+            raise AuthenticationError(f"{auth_401_prefix}: {error_msg}")
+        if status_code == 403:
+            raise AuthenticationError(f"Access denied: {error_msg}")
+        if status_code == 404:
+            raise ModelNotFoundError(f"{not_found_label}: {error_msg}")
+        if status_code == 429:
+            raise RateLimitError(
+                f"Rate limit exceeded: {error_msg}",
+                retry_after=self._parse_retry_after(response),
+            )
+        if status_code == 400:
+            if any(tok in error_msg.lower() for tok in ("context", "context_length", "length", "tokens")):
+                raise ContextLengthError(error_msg)
+            raise InvalidRequestError(error_msg)
+        if overloaded_status and status_code == overloaded_status:
+            raise TransientError(f"{provider_label} service overloaded: {error_msg}")
+        if status_code >= 500:
+            raise TransientError(f"{provider_label} server error ({status_code}): {error_msg}")
+        raise ProviderError(f"{provider_label} error ({status_code}): {error_msg}")
+
+    async def close(self):
+        """Close the HTTP client if initialized."""
+        if self._client and not getattr(self._client, "is_closed", True):
+            await self._client.aclose()
+            self._client = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
     
     def __repr__(self) -> str:
         return (

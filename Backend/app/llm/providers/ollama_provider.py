@@ -103,12 +103,7 @@ class OllamaLLMProvider(BaseLLMProvider):
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client"""
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.effective_base_url,
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._client
+        return await self._get_http_client()
     
     async def is_available(self) -> bool:
         """Check if Ollama server is reachable"""
@@ -405,9 +400,3 @@ class OllamaLLMProvider(BaseLLMProvider):
                 message=f"Generation test failed: {e}",
                 error_code="GENERATION_ERROR",
             )
-    
-    async def close(self):
-        """Close the HTTP client"""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None

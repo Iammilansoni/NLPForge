@@ -17,23 +17,18 @@ Features:
 """
 
 import time
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import httpx
 
 from app.core.logger import logger
 from app.llm.providers.base import (
-    AuthenticationError,
     BaseLLMProvider,
     ConnectionTestResult,
-    ContextLengthError,
-    InvalidRequestError,
     LLMConfig,
     LLMResponse,
-    ModelNotFoundError,
     ProviderError,
     ProviderType,
-    RateLimitError,
     TransientError,
 )
 
@@ -115,13 +110,7 @@ class CustomHTTPProvider(BaseLLMProvider):
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client"""
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.effective_base_url,
-                headers=self._get_headers(),
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._client
+        return await self._get_http_client(headers=self._get_headers())
     
     async def generate(
         self,
@@ -207,30 +196,12 @@ class CustomHTTPProvider(BaseLLMProvider):
     
     def _handle_error_response(self, response: httpx.Response):
         """Parse and raise appropriate exception for error responses"""
-        try:
-            error_data = response.json()
-            error_msg = error_data.get("error", {}).get("message", str(error_data))
-        except Exception:
-            error_msg = response.text
-        
-        status_code = response.status_code
-        
-        if status_code == 401:
-            raise AuthenticationError(f"Authentication failed: {error_msg}")
-        elif status_code == 403:
-            raise AuthenticationError(f"Access denied: {error_msg}")
-        elif status_code == 404:
-            raise ModelNotFoundError(f"Model or endpoint not found: {error_msg}")
-        elif status_code == 429:
-            raise RateLimitError(f"Rate limit exceeded: {error_msg}")
-        elif status_code == 400:
-            if "context" in error_msg.lower() or "length" in error_msg.lower():
-                raise ContextLengthError(error_msg)
-            raise InvalidRequestError(error_msg)
-        elif status_code >= 500:
-            raise TransientError(f"Server error ({status_code}): {error_msg}")
-        else:
-            raise ProviderError(f"Error ({status_code}): {error_msg}")
+        self._raise_http_error(
+            response,
+            provider_label="Server",
+            auth_401_prefix="Authentication failed",
+            not_found_label="Model or endpoint not found",
+        )
     
     async def test_connection(self) -> ConnectionTestResult:
         """Test custom endpoint connectivity."""
@@ -273,9 +244,3 @@ class CustomHTTPProvider(BaseLLMProvider):
                 message=f"Connection failed: {e}",
                 error_code="CONNECTION_ERROR",
             )
-    
-    async def close(self):
-        """Close the HTTP client"""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
