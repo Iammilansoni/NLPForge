@@ -42,7 +42,6 @@ from app.core.postgres import get_db
 from app.models.database_models import (
     CSVData,
     Dataset,
-    ExpectedResponse,
     Metadata,
     Parameter,
     Template,
@@ -51,8 +50,6 @@ from app.models.database_models import (
 from app.models.schemas.embedding_schemas import (
     SearchDatasetRequest,
 )
-from app.nlp.dataset_generator import get_enterprise_dataset_generator
-from app.services.audit_service import get_audit_service
 from app.services.dataset_task_manager import get_task_manager
 from app.services.multi_model_embedding_service import (
     dataset_embedding,
@@ -110,22 +107,6 @@ class DatasetGenerateRequest(BaseModel):
     examples: Optional[int] = None
 
 
-class EmbedDatasetRequest(BaseModel):
-    """Request to embed a dataset"""
-    dataset_id: str
-    model: Optional[str] = None
-    batch_size: Optional[int] = 32
-
-
-class EmbedDatasetResponse(BaseModel):
-    """Response for embedding request"""
-    task_id: str
-    status: str
-    message: str
-    model: str
-    is_reembed: bool
-
-
 class SearchSimilarTestCasesRequest(BaseModel):
     """Request to search similar test cases"""
     template_id: str = Field(..., description="Template ID to search within")
@@ -133,13 +114,24 @@ class SearchSimilarTestCasesRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=50, description="Number of results")
 
 
-class EmbeddingStatusResponse(BaseModel):
-    """Response for embedding status"""
-    task_id: str
-    status: str
-    message: str
-    created_at: Optional[str] = None
-    completed_at: Optional[str] = None
+async def _get_owned_dataset(
+    db: AsyncSession,
+    dataset_id: str,
+    user_id: UUID,
+    *,
+    detail: str = "Dataset not found",
+) -> Dataset:
+    """Fetch a dataset scoped to `user_id` or raise 404."""
+    result = await db.execute(
+        select(Dataset).where(
+            Dataset.dataset_id == UUID(dataset_id),
+            Dataset.u_id == user_id,
+        )
+    )
+    dataset = result.scalar_one_or_none()
+    if not dataset:
+        raise HTTPException(status_code=404, detail=detail)
+    return dataset
 
 
 # ============= HELPER FUNCTIONS FOR POSTGRESQL STORAGE =============
@@ -364,141 +356,6 @@ async def upload_dataset(
     }
 
 
-async def _run_generation_background(
-    task_id: str,
-    template_data: dict,
-    dataset_request_dict: dict,
-    user_id_str: str,
-    user_id_uuid,
-    template_id_str: str,
-):
-    """
-    Background coroutine: runs the full LLM generation + DB storage without
-    blocking the HTTP request. Uses its own DB session so it is completely
-    decoupled from the request lifecycle.
-    """
-    import asyncio
-
-    from app.core.postgres import AsyncSessionLocal
-    from app.models.schemas.embedding_schemas import EmbeddingStatus
-    from app.services.dataset_task_manager import get_task_manager
-
-    task_manager = get_task_manager()
-
-    try:
-        async with AsyncSessionLocal() as bg_db:
-            enterprise_generator = get_enterprise_dataset_generator()
-
-            result = await enterprise_generator.generate_dataset_from_template(
-                template_data=template_data,
-                num_examples=dataset_request_dict.get("num_examples"),
-                user_prompt=dataset_request_dict.get("user_prompt", ""),
-                focus_areas=dataset_request_dict.get("focus_areas"),
-                scenario_distribution=dataset_request_dict.get("scenario_distribution"),
-                task_id=task_id,
-                user_id=user_id_str,
-                db=bg_db,
-            )
-
-            if not result.get("success"):
-                task_manager.update_task(
-                    task_id,
-                    status="failed",
-                    message=f"Dataset generation failed: {result.get('error')}",
-                    error=result.get("error"),
-                    progress=0,
-                )
-                return
-
-            csv_path = result["paths"]["csv"]
-
-            # Store in PostgreSQL
-            dataset = None
-            try:
-                dataset = await store_csv_to_postgresql(
-                    csv_path=csv_path,
-                    user_id=user_id_uuid,
-                    template_id=UUID(template_id_str),
-                    db=bg_db,
-                    dataset_name=f"{result['template_name']}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}",
-                    generated_with_llm=result.get("model_used"),
-                    generation_prompt=dataset_request_dict.get("user_prompt", ""),
-                    scenario_distribution=result.get("scenario_distribution"),
-                )
-                logger.info(f"Background task: stored dataset in PostgreSQL (id={dataset.dataset_id})")
-            except Exception as store_error:
-                logger.error(f"Background task: failed to store dataset: {store_error}", exc_info=True)
-                task_manager.update_task(
-                    task_id,
-                    status="failed",
-                    message=f"Failed to store dataset: {store_error}",
-                    error=str(store_error),
-                )
-                return
-
-            # Mark embedding as pending
-            from app.models.schemas.embedding_schemas import EmbeddingStatus
-            if dataset:
-                dataset.embedding_status = EmbeddingStatus.PENDING
-                await bg_db.commit()
-
-            task_manager.update_progress(task_id, 95, "Finalizing...", "finalize")
-
-            # Audit log
-            audit_service = get_audit_service()
-            try:
-                await audit_service.log_dataset_generated(
-                    db=bg_db,
-                    user_id=user_id_uuid,
-                    template_id=UUID(template_id_str),
-                    dataset_path=csv_path,
-                    num_examples=result["total_generated"],
-                    metadata_={
-                        "template_name": result["template_name"],
-                        "user_prompt": dataset_request_dict.get("user_prompt", "")[:200],
-                        "scenario_distribution": result["scenario_distribution"],
-                        "embedding_status": "pending",
-                    },
-                    request=None,
-                )
-            except Exception as audit_err:
-                logger.warning(f"Background task: audit log failed (non-fatal): {audit_err}")
-
-            task_manager.update_task(
-                task_id,
-                status="completed",
-                message=f"Generated {result['total_generated']} test cases. Click 'Embed to Redis' to create vectors.",
-                result={
-                    "total_generated": result["total_generated"],
-                    "csv_path": csv_path,
-                    "dataset_id": str(dataset.dataset_id) if dataset else None,
-                    "embedded_to_redis": False,
-                    "embedding_status": "pending",
-                    "template_name": result["template_name"],
-                    "template_id": result["template_id"],
-                    "requested": result["requested"],
-                    "scenario_distribution": result["scenario_distribution"],
-                    "category_distribution": result["category_distribution"],
-                    "csv_preview": result["csv_preview"],
-                    "user_prompt": result["user_prompt"],
-                    "focus_areas": result["focus_areas"],
-                    "timestamp": result["timestamp"],
-                    "download_url": f"/v1/datasets/download/{os.path.basename(csv_path)}",
-                    "stored_in_postgresql": dataset is not None,
-                },
-                files={"csv": csv_path},
-            )
-
-    except Exception as e:
-        logger.error(f"Background generation task {task_id} failed: {e}", exc_info=True)
-        try:
-            task_manager.update_task(
-                task_id, status="failed", message=str(e), error=str(e)
-            )
-        except Exception:
-            pass
-
-
 @router.post("/generate", status_code=202)
 async def generate_dataset(
     request: Request,
@@ -553,7 +410,7 @@ async def generate_dataset(
                         "error": "Template Not Approved",
                         "message": f"Dataset generation is only allowed for approved templates. Current status: '{metadata.status}'",
                         "template_id": str(dataset_request.template_id),
-                        "template_name": template.name,
+                        "template_name": template.api_name,
                         "current_status": metadata.status,
                         "required_status": "approved",
                         "workflow": "Submit template for review → Expert approves → Dataset generation enabled",
@@ -935,60 +792,6 @@ async def list_tasks(
         "tasks": filtered_tasks
     }
 
-# ============= DATASET EMBEDDING =============
-# NOTE: These endpoints are temporarily disabled due to missing Dataset model
-# Embedding happens automatically after dataset generation via auto_embed_generated_dataset()
-
-# @router.post("/embed", response_model=EmbedDatasetResponse)
-# async def embed_dataset(
-#     request: EmbedDatasetRequest,
-#     current_user: User = Depends(get_current_user),
-#     db: Session = Depends(get_db)
-# ):
-#     """
-#     Start background job to embed all rows in a dataset
-#     
-#     NOTE: Currently disabled - embedding happens automatically after generation
-#     """
-#     raise HTTPException(
-#         status_code=501,
-#         detail="Manual embedding endpoint not implemented. Embedding happens automatically after dataset generation."
-#     )
-
-
-# @router.get("/embed/status/{task_id}", response_model=EmbeddingStatusResponse)
-# async def get_embedding_status(
-#     task_id: str,
-#     current_user: User = Depends(get_current_user)
-# ):
-#     """Get status of embedding job"""
-#     raise HTTPException(
-#         status_code=501,
-#         detail="Embedding status endpoint not implemented. Check dataset generation task status instead."
-#     )
-
-
-# ============= DATASET SEARCH =============
-# NOTE: Search functionality temporarily disabled - will be re-enabled with proper Dataset model
-
-# @router.post("/search")
-# async def search_dataset(
-#     request: SearchDatasetRequest,
-#     current_user: User = Depends(get_current_user),
-#     db: Session = Depends(get_db)
-# ):
-#     """
-#     Search vectors in a dataset using semantic similarity
-#     
-#     NOTE: Currently disabled - will be re-enabled with proper Dataset model
-#     """
-#     raise HTTPException(
-#         status_code=501,
-#         detail="Search endpoint not implemented yet."
-#     )
-
-
-# ============= DATASET INFO & MANAGEMENT =============
 
 # ============= POSTGRESQL DATA RETRIEVAL =============
 
@@ -1058,17 +861,8 @@ async def get_dataset_from_db(
     Get dataset metadata and summary from PostgreSQL.
     """
     try:
-        result = await db.execute(
-            select(Dataset).where(
-                Dataset.dataset_id == UUID(dataset_id),
-                Dataset.u_id == current_user.u_id
-            )
-        )
-        dataset = result.scalar_one_or_none()
-        
-        if not dataset:
-            raise HTTPException(status_code=404, detail="Dataset not found")
-        
+        dataset = await _get_owned_dataset(db, dataset_id, current_user.u_id)
+
         return {
             "dataset_id": str(dataset.dataset_id),
             "name": dataset.name,
@@ -1112,18 +906,8 @@ async def get_dataset_rows(
     Supports pagination and filtering by scenario_type.
     """
     try:
-        # Verify dataset ownership
-        dataset_result = await db.execute(
-            select(Dataset).where(
-                Dataset.dataset_id == UUID(dataset_id),
-                Dataset.u_id == current_user.u_id
-            )
-        )
-        dataset = dataset_result.scalar_one_or_none()
-        
-        if not dataset:
-            raise HTTPException(status_code=404, detail="Dataset not found")
-        
+        await _get_owned_dataset(db, dataset_id, current_user.u_id)
+
         # Build query for rows
         query = select(CSVData).where(CSVData.dataset_id == UUID(dataset_id))
         
@@ -1189,18 +973,8 @@ async def delete_dataset_from_db(
     WARNING: This permanently deletes all associated CSV rows and embeddings.
     """
     try:
-        # Verify dataset ownership
-        result = await db.execute(
-            select(Dataset).where(
-                Dataset.dataset_id == UUID(dataset_id),
-                Dataset.u_id == current_user.u_id
-            )
-        )
-        dataset = result.scalar_one_or_none()
-        
-        if not dataset:
-            raise HTTPException(status_code=404, detail="Dataset not found")
-        
+        dataset = await _get_owned_dataset(db, dataset_id, current_user.u_id)
+
         # 1. Remove the dataset's routing vectors. vector_rows.dataset_id carries
         #    no FK, so without this the deleted dataset would keep answering queries.
         from app.core.tenancy import tenant_session
@@ -1258,18 +1032,8 @@ async def rename_dataset(
     - Template mapping
     """
     try:
-        # Verify dataset ownership
-        result = await db.execute(
-            select(Dataset).where(
-                Dataset.dataset_id == UUID(dataset_id),
-                Dataset.u_id == current_user.u_id
-            )
-        )
-        dataset = result.scalar_one_or_none()
-        
-        if not dataset:
-            raise HTTPException(status_code=404, detail="Dataset not found")
-        
+        dataset = await _get_owned_dataset(db, dataset_id, current_user.u_id)
+
         old_name = dataset.name
         dataset.name = request.name
         dataset.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1751,17 +1515,10 @@ async def get_dataset_info(
     - Embedding status and progress
     - Timestamps
     """
-    result = await db.execute(
-        select(Dataset).where(
-            Dataset.dataset_id == UUID(dataset_id),
-            Dataset.u_id == current_user.u_id
-        )
+    dataset = await _get_owned_dataset(
+        db, dataset_id, current_user.u_id, detail=f"Dataset {dataset_id} not found"
     )
-    dataset = result.scalar_one_or_none()
-    
-    if not dataset:
-        raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} not found")
-    
+
     return {
         "dataset_id": str(dataset.dataset_id),
         "name": dataset.name,
@@ -1864,13 +1621,7 @@ async def search_dataset(
         get_multi_model_semantic_service,
     )
 
-    owned = await db.execute(
-        select(Dataset.dataset_id).where(
-            Dataset.dataset_id == UUID(dataset_id), Dataset.u_id == current_user.u_id
-        )
-    )
-    if owned.scalar_one_or_none() is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found")
+    await _get_owned_dataset(db, dataset_id, current_user.u_id)
 
     semantic_service = get_multi_model_semantic_service()
     search = await semantic_service.semantic_search(

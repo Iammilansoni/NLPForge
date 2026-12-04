@@ -147,9 +147,9 @@ def generate_dataset_task(self: NLPForgeTask, payload: Dict[str, Any]) -> Dict[s
     """
     Celery task: generate an NLP dataset from a template using an LLM provider.
 
-    Replaces _run_generation_background() + asyncio.ensure_future() in datasets.py.
-    Runs synchronously in the worker process. Async LLM calls are wrapped with
-    asyncio.run() — safe here because the worker has no running event loop.
+    Runs synchronously in the worker process (decoupled from FastAPI HTTP workers).
+    Async LLM calls are wrapped with asyncio.run() — safe here because the worker
+    has no running event loop.
 
     Args:
         payload: See module-level docstring for the payload contract.
