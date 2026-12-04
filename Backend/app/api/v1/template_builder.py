@@ -18,7 +18,7 @@ from typing import List, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user
@@ -69,6 +69,116 @@ def validate_uuid(template_id: str) -> UUID:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid template ID format: '{template_id}'. Expected UUID format (e.g., '123e4567-e89b-12d3-a456-426614174000')"
+        )
+
+
+def _serialize_parameter(p) -> dict:
+    if hasattr(p, "model_dump"):
+        return p.model_dump()
+    return {
+        "name": p.name,
+        "type": p.type,
+        "required": bool(p.required),
+        "example": p.example,
+        "description": p.description,
+    }
+
+
+def _build_template_response(
+    template: Template,
+    metadata: Optional[Metadata],
+    parameters: list,
+    *,
+    default_empty_samples: bool = False,
+    endpoint_fallback: bool = True,
+) -> TemplateResponse:
+    sample_requests = template.sample_requests or [] if default_empty_samples else template.sample_requests
+    sample_responses = template.sample_responses or [] if default_empty_samples else template.sample_responses
+    endpoint = (template.endpoint or template.Field) if endpoint_fallback else template.endpoint
+    return TemplateResponse(
+        template_id=str(template.t_id),
+        user_id=str(template.u_id),
+        api_name=template.api_name,
+        description=template.description,
+        base_url=template.base_url,
+        method=template.method,
+        endpoint=endpoint,
+        json_schema=template.json_schema,
+        response_schema=template.response_schema,
+        sample_requests=sample_requests,
+        sample_responses=sample_responses,
+        parameters=[_serialize_parameter(p) for p in parameters],
+        domain_tags=template.domain_tags or [],
+        expert_notes=metadata.expert_notes if metadata else None,
+        status=metadata.status if metadata else TemplateStatus.DRAFT.value,
+        auth_config=template.auth_config,
+        headers=template.headers,
+        rate_limit=template.rate_limit,
+        assertions=template.assertions,
+        created_at=template.created_at,
+        updated_at=template.updated_at,
+    )
+
+
+async def _get_owned_template(
+    db: AsyncSession,
+    template_uuid: UUID,
+    user_id: UUID,
+    *,
+    detail: str = "Template not found",
+) -> Template:
+    result = await db.execute(
+        select(Template).where(Template.t_id == template_uuid, Template.u_id == user_id)
+    )
+    template = result.scalar_one_or_none()
+    if not template:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    return template
+
+
+async def _find_owned_metadata(
+    db: AsyncSession, template_uuid: UUID, user_id: UUID
+) -> Optional[Metadata]:
+    result = await db.execute(
+        select(Metadata).where(Metadata.t_id == template_uuid, Metadata.u_id == user_id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _get_owned_metadata(
+    db: AsyncSession,
+    template_uuid: UUID,
+    user_id: UUID,
+    *,
+    detail: str = "Template not found",
+) -> Metadata:
+    metadata = await _find_owned_metadata(db, template_uuid, user_id)
+    if not metadata:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    return metadata
+
+
+async def _get_template_name(db: AsyncSession, template_uuid: UUID) -> str:
+    result = await db.execute(select(Template.api_name).where(Template.t_id == template_uuid))
+    return result.scalar_one_or_none() or "Unknown"
+
+
+async def _replace_parameters(
+    db: AsyncSession, user_id: UUID, template_uuid: UUID, parameters: list
+) -> None:
+    await db.execute(delete(Parameter).where(Parameter.t_id == template_uuid))
+    for param in parameters:
+        db.add(
+            Parameter(
+                p_id=uuid4(),
+                u_id=user_id,
+                t_id=template_uuid,
+                name=param.name,
+                type=param.type,
+                required=1 if param.required else 0,
+                example=_example_text(param.example),
+                description=param.description,
+            )
         )
 
 
@@ -167,33 +277,8 @@ async def create_template(
         await db.refresh(new_template)
         
         logger.info(f"Template created: {new_template.api_name} (ID: {new_template.t_id}) by user {current_user.u_id}")
-        
-        # Build response
-        response = TemplateResponse(
-            template_id=str(new_template.t_id),
-            user_id=str(new_template.u_id),
-            api_name=new_template.api_name,
-            description=new_template.description,
-            base_url=new_template.base_url,
-            method=new_template.method,
-            endpoint=new_template.endpoint or new_template.Field,
-            json_schema=new_template.json_schema,
-            response_schema=new_template.response_schema,
-            sample_requests=new_template.sample_requests,
-            sample_responses=new_template.sample_responses,
-            parameters=[param.model_dump() for param in template_data.parameters],
-            domain_tags=template_data.domain_tags,  # Already List[str]
-            expert_notes=None,
-            status=TemplateStatus.DRAFT.value,
-            auth_config=new_template.auth_config,
-            headers=new_template.headers,
-            rate_limit=new_template.rate_limit,
-            assertions=new_template.assertions,
-            created_at=new_template.created_at,
-            updated_at=new_template.updated_at
-        )
-        
-        return response
+
+        return _build_template_response(new_template, metadata, template_data.parameters)
         
     except Exception as e:
         logger.error(f"Error creating template: {e}")
@@ -283,33 +368,13 @@ async def create_draft_template(
         await db.refresh(new_template)
         
         logger.info(f"Draft template created: {new_template.api_name} (ID: {new_template.t_id}) by user {current_user.u_id}")
-        
-        # Build response
-        response = TemplateResponse(
-            template_id=str(new_template.t_id),
-            user_id=str(new_template.u_id),
-            api_name=new_template.api_name,
-            description=new_template.description,
-            base_url=new_template.base_url,
-            method=new_template.method,
-            endpoint=new_template.endpoint,
-            json_schema=new_template.json_schema,
-            response_schema=new_template.response_schema,
-            sample_requests=new_template.sample_requests,
-            sample_responses=new_template.sample_responses,
-            parameters=[p.model_dump() if hasattr(p, 'model_dump') else {'name': p.name, 'type': p.type, 'required': p.required, 'example': p.example, 'description': p.description} for p in (template_data.parameters or [])],
-            domain_tags=template_data.domain_tags or [],
-            expert_notes=None,
-            status=TemplateStatus.DRAFT.value,
-            auth_config=new_template.auth_config,
-            headers=new_template.headers,
-            rate_limit=new_template.rate_limit,
-            assertions=new_template.assertions,
-            created_at=new_template.created_at,
-            updated_at=new_template.updated_at
+
+        return _build_template_response(
+            new_template,
+            metadata,
+            template_data.parameters or [],
+            endpoint_fallback=False,
         )
-        
-        return response
         
     except Exception as e:
         logger.error(f"Error creating draft template: {e}")
@@ -335,34 +400,16 @@ async def update_draft_template(
     Only works for templates in 'draft' or 'rejected' status.
     """
     try:
-        # Get template
-        result = await db.execute(
-            select(Template).where(
-                Template.t_id == UUID(template_id),
-                Template.u_id == current_user.u_id
-            )
-        )
-        template = result.scalar_one_or_none()
-        
-        if not template:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        # Check status
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == template.t_id, Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
+        template = await _get_owned_template(db, UUID(template_id), current_user.u_id)
+        metadata = await _find_owned_metadata(db, template.t_id, current_user.u_id)
+
         editable_statuses = [TemplateStatus.DRAFT.value, TemplateStatus.REJECTED.value]
         if metadata and metadata.status not in editable_statuses:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Cannot edit template with status '{metadata.status}'. Only 'draft' or 'rejected' templates can be edited."
             )
-        
+
         # Update fields (all optional)
         if template_data.api_name is not None:
             template.api_name = template_data.api_name
@@ -393,73 +440,23 @@ async def update_draft_template(
             template.rate_limit = template_data.rate_limit
         if template_data.assertions is not None:
             template.assertions = template_data.assertions
-        
+
         template.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        
-        # Update parameters if provided
+
         if template_data.parameters is not None:
-            # Delete existing parameters
-            await db.execute(
-                delete(Parameter).where(Parameter.t_id == template.t_id)
-            )
-            
-            # Create new parameters
-            for param in template_data.parameters:
-                new_param = Parameter(
-                    p_id=uuid4(),
-                    u_id=current_user.u_id,
-                    t_id=template.t_id,
-                    name=param.name,
-                    type=param.type,
-                    required=1 if param.required else 0,
-                    example=_example_text(param.example),
-                    description=param.description
-                )
-                db.add(new_param)
-        
+            await _replace_parameters(db, current_user.u_id, template.t_id, template_data.parameters)
+
         await db.commit()
         await db.refresh(template)
-        
+
         logger.info(f"Draft template updated: {template.api_name} (ID: {template.t_id}) by user {current_user.u_id}")
-        
-        # Get updated parameters
+
         params_result = await db.execute(
             select(Parameter).where(Parameter.t_id == template.t_id)
         )
-        params = params_result.scalars().all()
-        
-        # Build response
-        response = TemplateResponse(
-            template_id=str(template.t_id),
-            user_id=str(template.u_id),
-            api_name=template.api_name,
-            description=template.description,
-            base_url=template.base_url,
-            method=template.method,
-            endpoint=template.endpoint,
-            json_schema=template.json_schema,
-            response_schema=template.response_schema,
-            sample_requests=template.sample_requests,
-            sample_responses=template.sample_responses,
-            parameters=[{
-                "name": p.name,
-                "type": p.type,
-                "required": bool(p.required),
-                "example": p.example,
-                "description": p.description
-            } for p in params],
-            domain_tags=template.domain_tags or [],
-            expert_notes=metadata.expert_notes if metadata else None,
-            status=metadata.status if metadata else "draft",
-            auth_config=template.auth_config,
-            headers=template.headers,
-            rate_limit=template.rate_limit,
-            assertions=template.assertions,
-            created_at=template.created_at,
-            updated_at=template.updated_at
+        return _build_template_response(
+            template, metadata, params_result.scalars().all(), endpoint_fallback=False
         )
-        
-        return response
         
     except HTTPException:
         raise
@@ -514,58 +511,39 @@ async def list_templates(
         
         result = await db.execute(query)
         templates = result.scalars().all()
-        
-        # Build responses
-        responses = []
-        for template in templates:
-            # Get metadata
-            metadata_result = await db.execute(
-                select(Metadata).where(Metadata.t_id == template.t_id, Metadata.u_id == current_user.u_id)
+
+        if domain_tag:
+            templates = [t for t in templates if domain_tag in (t.domain_tags or [])]
+
+        template_ids = [t.t_id for t in templates]
+        meta_by_tid: dict[UUID, Metadata] = {}
+        params_by_tid: dict[UUID, list[Parameter]] = {}
+        if template_ids:
+            meta_rows = (
+                await db.execute(
+                    select(Metadata).where(
+                        Metadata.t_id.in_(template_ids),
+                        Metadata.u_id == current_user.u_id,
+                    )
+                )
+            ).scalars().all()
+            meta_by_tid = {m.t_id: m for m in meta_rows}
+
+            param_rows = (
+                await db.execute(select(Parameter).where(Parameter.t_id.in_(template_ids)))
+            ).scalars().all()
+            for p in param_rows:
+                params_by_tid.setdefault(p.t_id, []).append(p)
+
+        return [
+            _build_template_response(
+                t,
+                meta_by_tid.get(t.t_id),
+                params_by_tid.get(t.t_id, []),
+                default_empty_samples=True,
             )
-            metadata = metadata_result.scalar_one_or_none()
-            
-            # Get parameters
-            params_result = await db.execute(
-                select(Parameter).where(Parameter.t_id == template.t_id)
-            )
-            params = params_result.scalars().all()
-            
-            # Apply domain_tag filter
-            if domain_tag and domain_tag not in (template.domain_tags or []):
-                continue
-            
-            response = TemplateResponse(
-                template_id=str(template.t_id),
-                user_id=str(template.u_id),
-                api_name=template.api_name,
-                description=template.description,
-                base_url=template.base_url,
-                method=template.method,
-                endpoint=template.endpoint or template.Field,
-                json_schema=template.json_schema,
-                response_schema=template.response_schema,
-                sample_requests=template.sample_requests or [],
-                sample_responses=template.sample_responses or [],
-                parameters=[{
-                    "name": p.name,
-                    "type": p.type,
-                    "required": bool(p.required),
-                    "example": p.example,
-                    "description": p.description
-                } for p in params],
-                domain_tags=template.domain_tags or [],
-                expert_notes=metadata.expert_notes if metadata else None,
-                status=metadata.status if metadata else "draft",
-                auth_config=template.auth_config,
-                headers=template.headers,
-                rate_limit=template.rate_limit,
-                assertions=template.assertions,
-                created_at=template.created_at,
-                updated_at=template.updated_at
-            )
-            responses.append(response)
-        
-        return responses
+            for t in templates
+        ]
         
     except Exception as e:
         logger.error(f"Error listing templates: {e}")
@@ -587,54 +565,26 @@ async def get_template_stats(
         Template statistics including counts by status and domain tags
     """
     try:
-        # Get total count - use UUID directly
         user_id = current_user.u_id
-        total_result = await db.execute(
-            select(Template).where(Template.u_id == user_id)
+        total = (
+            await db.execute(select(func.count(Template.t_id)).where(Template.u_id == user_id))
+        ).scalar() or 0
+        grouped = await db.execute(
+            select(Metadata.status, func.count(Metadata.m_id))
+            .join(Template, Template.t_id == Metadata.t_id)
+            .where(Template.u_id == user_id)
+            .group_by(Metadata.status)
         )
-        total = len(total_result.scalars().all())
-        
-        # Get counts by status - join with Metadata since status is stored there
-        draft_result = await db.execute(
-            select(Template).join(Metadata, Template.t_id == Metadata.t_id).where(
-                Template.u_id == user_id,
-                Metadata.status == TemplateStatus.DRAFT.value
-            )
-        )
-        draft_count = len(draft_result.scalars().all())
-        
-        review_result = await db.execute(
-            select(Template).join(Metadata, Template.t_id == Metadata.t_id).where(
-                Template.u_id == user_id,
-                Metadata.status == TemplateStatus.REVIEW.value
-            )
-        )
-        review_count = len(review_result.scalars().all())
-        
-        approved_result = await db.execute(
-            select(Template).join(Metadata, Template.t_id == Metadata.t_id).where(
-                Template.u_id == user_id,
-                Metadata.status == TemplateStatus.APPROVED.value
-            )
-        )
-        approved_count = len(approved_result.scalars().all())
-        
-        rejected_result = await db.execute(
-            select(Template).join(Metadata, Template.t_id == Metadata.t_id).where(
-                Template.u_id == user_id,
-                Metadata.status == TemplateStatus.REJECTED.value
-            )
-        )
-        rejected_count = len(rejected_result.scalars().all())
-        
+        counts = dict(grouped.all())
+
         return {
             "total_templates": total,
             "by_status": {
-                "draft": draft_count,
-                "review": review_count,
-                "approved": approved_count,
-                "rejected": rejected_count
-            }
+                "draft": counts.get(TemplateStatus.DRAFT.value, 0),
+                "review": counts.get(TemplateStatus.REVIEW.value, 0),
+                "approved": counts.get(TemplateStatus.APPROVED.value, 0),
+                "rejected": counts.get(TemplateStatus.REJECTED.value, 0),
+            },
         }
         
     except Exception as e:
@@ -653,66 +603,15 @@ async def get_template(
 ):
     """Get template by ID"""
     try:
-        # Validate UUID format
         validated_id = validate_uuid(template_id)
-        
-        result = await db.execute(
-            select(Template).where(
-                Template.t_id == validated_id,
-                Template.u_id == current_user.u_id
-            )
-        )
-        template = result.scalar_one_or_none()
-        
-        if not template:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == template.t_id, Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        # Get parameters
+        template = await _get_owned_template(db, validated_id, current_user.u_id)
+        metadata = await _find_owned_metadata(db, template.t_id, current_user.u_id)
         params_result = await db.execute(
             select(Parameter).where(Parameter.t_id == template.t_id)
         )
-        params = params_result.scalars().all()
-        
-        response = TemplateResponse(
-            template_id=str(template.t_id),
-            user_id=str(template.u_id),
-            api_name=template.api_name,
-            description=template.description,
-            base_url=template.base_url,
-            method=template.method,
-            endpoint=template.endpoint or template.Field,
-            json_schema=template.json_schema,
-            response_schema=template.response_schema,
-            sample_requests=template.sample_requests or [],
-            sample_responses=template.sample_responses or [],
-            parameters=[{
-                "name": p.name,
-                "type": p.type,
-                "required": bool(p.required),
-                "example": p.example,
-                "description": p.description
-            } for p in params],
-            domain_tags=template.domain_tags or [],
-            expert_notes=metadata.expert_notes if metadata else None,
-            status=metadata.status if metadata else "draft",
-            auth_config=template.auth_config,
-            headers=template.headers,
-            rate_limit=template.rate_limit,
-            assertions=template.assertions,
-            created_at=template.created_at,
-            updated_at=template.updated_at
+        return _build_template_response(
+            template, metadata, params_result.scalars().all(), default_empty_samples=True
         )
-        
-        return response
         
     except HTTPException:
         raise
@@ -739,34 +638,16 @@ async def update_template(
     Once submitted for review or approved, create a new version instead.
     """
     try:
-        # Get template
-        result = await db.execute(
-            select(Template).where(
-                Template.t_id == UUID(template_id),
-                Template.u_id == current_user.u_id
-            )
-        )
-        template = result.scalar_one_or_none()
-        
-        if not template:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        # Check status - allow editing for both draft and rejected templates
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == template.t_id, Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
+        template = await _get_owned_template(db, UUID(template_id), current_user.u_id)
+        metadata = await _find_owned_metadata(db, template.t_id, current_user.u_id)
+
         editable_statuses = [TemplateStatus.DRAFT.value, TemplateStatus.REJECTED.value]
         if metadata and metadata.status not in editable_statuses:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Cannot edit template with status '{metadata.status}'. Only 'draft' or 'rejected' templates can be edited."
             )
-        
+
         # Update fields
         if template_data.api_name:
             template.api_name = template_data.api_name
@@ -784,13 +665,10 @@ async def update_template(
         if template_data.response_schema is not None:
             template.response_schema = template_data.response_schema
         if template_data.sample_requests:
-            # sample_requests is already List[Dict], no need for model_dump
             template.sample_requests = template_data.sample_requests
         if template_data.sample_responses:
-            # sample_responses is already List[Dict], no need for model_dump
             template.sample_responses = template_data.sample_responses
         if template_data.domain_tags:
-            # domain_tags is already List[str], no enum conversion needed
             template.domain_tags = template_data.domain_tags
         if template_data.auth_config is not None:
             template.auth_config = template_data.auth_config
@@ -800,27 +678,11 @@ async def update_template(
             template.rate_limit = template_data.rate_limit
         if template_data.assertions is not None:
             template.assertions = template_data.assertions
-        
+
         template.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        
-        # Update parameters if provided
+
         if template_data.parameters:
-            # Delete old parameters
-            await db.execute(delete(Parameter).where(Parameter.t_id == template.t_id))
-            
-            # Create new parameters
-            for param in template_data.parameters:
-                new_param = Parameter(
-                    p_id=uuid4(),
-                    u_id=current_user.u_id,
-                    t_id=template.t_id,
-                    name=param.name,
-                    type=param.type,
-                    required=1 if param.required else 0,
-                    example=_example_text(param.example),
-                    description=param.description
-                )
-                db.add(new_param)
+            await _replace_parameters(db, current_user.u_id, template.t_id, template_data.parameters)
         
         await db.commit()
         await db.refresh(template)
@@ -931,79 +793,102 @@ async def delete_template(
 
 # --- Internal Validation Helper ---
 
-async def _validate_template_internal(template_id: str, db: AsyncSession, current_user: User) -> TemplateValidationResponse:
-    """
-    Internal validation function for template submission.
-    Checks all strict requirements before allowing submission for review.
-    """
-    # Get template
-    template = await get_template(template_id, db, current_user)
-    
-    errors = []
-    warnings = []
-    
-    # Check description word count (500+ words requirement)
-    word_count = len(template.description.split()) if template.description else 0
+def _validate_template_fields(
+    template: TemplateResponse,
+    *,
+    detailed: bool = False,
+) -> TemplateValidationResponse:
+    """Evaluate strict template readiness rules shared by submission and GET /validate."""
+    errors: List[TemplateValidationError] = []
+    warnings: List[str] = []
+
+    description = template.description or ""
+    word_count = len(description.split())
     if word_count < 500:
         errors.append(TemplateValidationError(
             field="description",
-            error=f"Description has only {word_count} words (minimum 500 required)",
-            suggestion="Add comprehensive details about the API"
+            error=(
+                f"Description has only {word_count} words (minimum 500 required for comprehensive documentation)"
+                if detailed else f"Description has only {word_count} words (minimum 500 required)"
+            ),
+            suggestion=(
+                "Add comprehensive details: purpose, use cases, technical architecture, integration patterns, "
+                "security considerations, error handling, performance characteristics, versioning, rate limiting, and monitoring"
+                if detailed else "Add comprehensive details about the API"
+            ),
         ))
-    
-    # Check sample requests
+
     sample_requests = template.sample_requests or []
     if len(sample_requests) < 3:
         errors.append(TemplateValidationError(
             field="sample_requests",
             error=f"Only {len(sample_requests)} sample requests (minimum 3 required)",
-            suggestion="Add at least 3 samples: 1 valid, 1 edge case, 1 error case"
+            suggestion="Add at least 3 samples: 1 valid, 1 edge case, 1 error case",
         ))
-    
-    # Check sample responses
+    elif detailed:
+        scenarios = [req.get("scenario", "valid") for req in sample_requests]
+        if "valid" not in scenarios:
+            warnings.append("No sample request marked as 'valid' scenario")
+        if "edge_case" not in scenarios and "error_case" not in scenarios:
+            warnings.append("Consider adding edge case or error case samples")
+
     sample_responses = template.sample_responses or []
     if len(sample_responses) < 3:
         errors.append(TemplateValidationError(
             field="sample_responses",
             error=f"Only {len(sample_responses)} sample responses (minimum 3 required)",
-            suggestion="Add expected responses matching your sample requests"
+            suggestion="Add expected responses matching your sample requests",
         ))
-    
-    # Check parameters
+
     parameters = template.parameters or []
     if len(parameters) < 1:
         errors.append(TemplateValidationError(
             field="parameters",
             error="No parameters defined (minimum 1 required)",
-            suggestion="Add parameter table with: name, type, required, example, description"
+            suggestion="Add parameter table with: name, type, required, example, description",
         ))
-    
-    # Check domain tags
+
     domain_tags = template.domain_tags or []
     if len(domain_tags) < 1:
         errors.append(TemplateValidationError(
             field="domain_tags",
             error="No domain tags specified (minimum 1 required)",
-            suggestion="Add relevant tags: telecom, fft, encryption, drone, etc."
+            suggestion="Add relevant tags: telecom, fft, encryption, drone, etc.",
         ))
-    
-    # Check JSON Schema
+
     json_schema = template.json_schema or {}
     if not json_schema.get("type"):
         errors.append(TemplateValidationError(
             field="json_schema",
             error="JSON Schema missing 'type' field",
-            suggestion="Add 'type' field (e.g., 'object', 'array')"
+            suggestion="Add 'type' field (e.g., 'object', 'array')",
         ))
-    
-    is_valid = len(errors) == 0
-    
+
+    can_generate = False
+    if detailed:
+        can_generate = template.status == TemplateStatus.APPROVED.value
+        status_warnings = {
+            TemplateStatus.DRAFT.value: "Template is in 'draft' status. Submit for review to enable dataset generation.",
+            TemplateStatus.REVIEW.value: "Template is under expert review. Waiting for approval.",
+            TemplateStatus.REJECTED.value: "Template was rejected. Please revise and re-submit.",
+        }
+        if template.status in status_warnings:
+            warnings.append(status_warnings[template.status])
+
     return TemplateValidationResponse(
-        is_valid=is_valid,
+        is_valid=len(errors) == 0,
         errors=errors,
         warnings=warnings,
-        can_generate_dataset=False  # Can't generate until approved
+        can_generate_dataset=can_generate,
     )
+
+
+async def _validate_template_internal(
+    template_id: str, db: AsyncSession, current_user: User
+) -> TemplateValidationResponse:
+    """Validate template before allowing submission for review."""
+    template = await get_template(template_id, db, current_user)
+    return _validate_template_fields(template, detailed=False)
 
 
 # ============= APPROVAL WORKFLOW =============
@@ -1196,6 +1081,105 @@ async def submit_for_review(
         )
 
 
+async def _approve_template_impl(
+    template_id: str,
+    db: AsyncSession,
+    current_user: User,
+    request: Request,
+    *,
+    confidence: Optional[float] = None,
+    expert_notes: Optional[str] = None,
+    apply_metadata_fields: bool = False,
+) -> TemplateApprovalResponse:
+    template_uuid = UUID(template_id)
+    metadata = await _get_owned_metadata(db, template_uuid, current_user.u_id)
+
+    if metadata.status == TemplateStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Template is already approved",
+        )
+
+    metadata.status = TemplateStatus.APPROVED.value
+    if apply_metadata_fields:
+        metadata.confidence = confidence
+        metadata.expert_notes = expert_notes
+    metadata.approved_by = current_user.u_id
+    metadata.approved_at = datetime.now(timezone.utc)
+    metadata.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    logger.info(f"Template approved: {template_id} by expert {current_user.u_id}")
+
+    template_name = await _get_template_name(db, template_uuid)
+    await get_audit_service().log_template_approved(
+        db=db,
+        user_id=metadata.u_id,
+        template_id=template_uuid,
+        template_name=template_name,
+        approver_id=current_user.u_id,
+        request=request,
+    )
+
+    return TemplateApprovalResponse(
+        template_id=template_id,
+        status=TemplateStatus.APPROVED.value,
+        message="Template approved for dataset generation",
+        approved_by=str(current_user.u_id),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+async def _reject_template_impl(
+    template_id: str,
+    rejection_reason: str,
+    db: AsyncSession,
+    current_user: User,
+    request: Request,
+    *,
+    improvement_suggestions: Optional[str] = None,
+    message_sep: str = " - ",
+) -> TemplateApprovalResponse:
+    template_uuid = UUID(template_id)
+    metadata = await _get_owned_metadata(db, template_uuid, current_user.u_id)
+
+    if metadata.status != TemplateStatus.REVIEW.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Template must be in 'review' status. Current status: '{metadata.status}'",
+        )
+
+    metadata.status = TemplateStatus.REJECTED.value
+    metadata.remarks = f"REJECTED: {rejection_reason}"
+    if improvement_suggestions:
+        metadata.expert_notes = improvement_suggestions
+    metadata.rejected_by = current_user.u_id
+    metadata.rejected_at = datetime.now(timezone.utc)
+    metadata.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    logger.info(f"Template rejected: {template_id} by expert {current_user.u_id}")
+
+    template_name = await _get_template_name(db, template_uuid)
+    await get_audit_service().log_template_rejected(
+        db=db,
+        user_id=metadata.u_id,
+        template_id=template_uuid,
+        template_name=template_name,
+        rejector_id=current_user.u_id,
+        reason=rejection_reason,
+        request=request,
+    )
+
+    return TemplateApprovalResponse(
+        template_id=template_id,
+        status=TemplateStatus.REJECTED.value,
+        message=f"Template rejected{message_sep}{rejection_reason}",
+        rejected_by=str(current_user.u_id),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
 @router.post("/{template_id}/approve", response_model=TemplateApprovalResponse)
 @limiter.limit("50/minute")  # Rate limit: 50 approvals per minute per IP
 async def approve_template_by_id(
@@ -1216,55 +1200,7 @@ async def approve_template_by_id(
     **Requires:** the caller owns the template (tenancy: nobody acts on another user's template)
     """
     try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        if metadata.status == TemplateStatus.APPROVED.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Template is already approved"
-            )
-        
-        # Approve template
-        metadata.status = TemplateStatus.APPROVED.value
-        metadata.approved_by = current_user.u_id
-        metadata.approved_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-
-        await db.commit()
-
-        logger.info(f"Template approved: {template_id} by expert {current_user.u_id}")
-
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_template_approved(
-            db=db,
-            user_id=metadata.u_id,
-            template_id=UUID(template_id),
-            template_name=template.api_name if template else "Unknown",
-            approver_id=current_user.u_id,
-            request=request
-        )
-
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=TemplateStatus.APPROVED.value,
-            message="Template approved for dataset generation",
-            approved_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-
+        return await _approve_template_impl(template_id, db, current_user, request)
     except HTTPException:
         raise
     except Exception as e:
@@ -1292,57 +1228,15 @@ async def approve_template(
     **Deprecated:** Use POST /{template_id}/approve instead
     """
     try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(approval_data.template_id), Metadata.u_id == current_user.u_id)
+        return await _approve_template_impl(
+            approval_data.template_id,
+            db,
+            current_user,
+            request,
+            confidence=approval_data.confidence,
+            expert_notes=approval_data.expert_notes,
+            apply_metadata_fields=True,
         )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        if metadata.status == TemplateStatus.APPROVED.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Template is already approved"
-            )
-        
-        # Approve template
-        metadata.status = TemplateStatus.APPROVED.value
-        metadata.confidence = approval_data.confidence
-        metadata.expert_notes = approval_data.expert_notes
-        metadata.approved_by = current_user.u_id
-        metadata.approved_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-
-        await db.commit()
-
-        logger.info(f"Template approved: {approval_data.template_id} by expert {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(approval_data.template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_template_approved(
-            db=db,
-            user_id=metadata.u_id,
-            template_id=UUID(approval_data.template_id),
-            template_name=template.api_name if template else "Unknown",
-            approver_id=current_user.u_id,
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=approval_data.template_id,
-            status=TemplateStatus.APPROVED.value,
-            message="Template approved for dataset generation",
-            approved_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-        
     except HTTPException:
         raise
     except Exception as e:
@@ -1370,62 +1264,14 @@ async def reject_template_by_id(
     **Requires:** the caller owns the template (tenancy: nobody acts on another user's template)
     """
     try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
+        reason = (
+            rejection_body.rejection_reason
+            if rejection_body and rejection_body.rejection_reason
+            else "Template requires revision"
         )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        if metadata.status != TemplateStatus.REVIEW.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Template must be in 'review' status. Current status: '{metadata.status}'"
-            )
-        
-        # Get rejection reason from body if provided
-        rejection_reason = "Template requires revision"
-        if rejection_body and rejection_body.rejection_reason:
-            rejection_reason = rejection_body.rejection_reason
-        
-        # Reject template
-        metadata.status = TemplateStatus.REJECTED.value
-        metadata.remarks = f"REJECTED: {rejection_reason}"
-        metadata.rejected_by = current_user.u_id
-        metadata.rejected_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-        
-        await db.commit()
-        
-        logger.info(f"Template rejected: {template_id} by expert {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_template_rejected(
-            db=db,
-            user_id=metadata.u_id,
-            template_id=UUID(template_id),
-            template_name=template.api_name if template else "Unknown",
-            rejector_id=current_user.u_id,
-            reason=rejection_reason,
-            request=request
+        return await _reject_template_impl(
+            template_id, reason, db, current_user, request, message_sep=" - "
         )
-        
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=TemplateStatus.REJECTED.value,
-            message=f"Template rejected - {rejection_reason}",
-            rejected_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-        
     except HTTPException:
         raise
     except Exception as e:
@@ -1453,59 +1299,15 @@ async def reject_template(
     **Deprecated:** Use POST /{template_id}/reject instead
     """
     try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(rejection_data.template_id), Metadata.u_id == current_user.u_id)
+        return await _reject_template_impl(
+            rejection_data.template_id,
+            rejection_data.rejection_reason,
+            db,
+            current_user,
+            request,
+            improvement_suggestions=rejection_data.improvement_suggestions,
+            message_sep=": ",
         )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        if metadata.status != TemplateStatus.REVIEW.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Template must be in 'review' status. Current status: '{metadata.status}'"
-            )
-        
-        # Reject template
-        metadata.status = TemplateStatus.REJECTED.value
-        metadata.remarks = f"REJECTED: {rejection_data.rejection_reason}"
-        if rejection_data.improvement_suggestions:
-            metadata.expert_notes = rejection_data.improvement_suggestions
-        metadata.rejected_by = current_user.u_id
-        metadata.rejected_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-        
-        await db.commit()
-        
-        logger.info(f"Template rejected: {rejection_data.template_id} by expert {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(rejection_data.template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_template_rejected(
-            db=db,
-            user_id=metadata.u_id,
-            template_id=UUID(rejection_data.template_id),
-            template_name=template.api_name if template else "Unknown",
-            rejector_id=current_user.u_id,
-            reason=rejection_data.rejection_reason,
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=rejection_data.template_id,
-            status=TemplateStatus.REJECTED.value,
-            message=f"Template rejected: {rejection_data.rejection_reason}",
-            rejected_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-        
     except HTTPException:
         raise
     except Exception as e:
@@ -1786,86 +1588,9 @@ async def validate_template(
     - Scenario coverage (valid + edge/error cases)
     """
     try:
-        # Get template
         template = await get_template(template_id, db, current_user)
-        
-        errors = []
-        warnings = []
-        
-        # Check description word count (500+ words requirement)
-        word_count = len(template.description.split())
-        if word_count < 500:
-            errors.append(TemplateValidationError(
-                field="description",
-                error=f"Description has only {word_count} words (minimum 500 required for comprehensive documentation)",
-                suggestion="Add comprehensive details: purpose, use cases, technical architecture, integration patterns, security considerations, error handling, performance characteristics, versioning, rate limiting, and monitoring"
-            ))
-        
-        # Check sample requests
-        if len(template.sample_requests) < 3:
-            errors.append(TemplateValidationError(
-                field="sample_requests",
-                error=f"Only {len(template.sample_requests)} sample requests (minimum 3 required)",
-                suggestion="Add at least 3 samples: 1 valid, 1 edge case, 1 error case"
-            ))
-        else:
-            scenarios = [req.get("scenario", "valid") for req in template.sample_requests]
-            if "valid" not in scenarios:
-                warnings.append("No sample request marked as 'valid' scenario")
-            if "edge_case" not in scenarios and "error_case" not in scenarios:
-                warnings.append("Consider adding edge case or error case samples")
-        
-        # Check sample responses
-        if len(template.sample_responses) < 3:
-            errors.append(TemplateValidationError(
-                field="sample_responses",
-                error=f"Only {len(template.sample_responses)} sample responses (minimum 3 required)",
-                suggestion="Add expected responses matching your sample requests"
-            ))
-        
-        # Check parameters
-        if len(template.parameters) < 1:
-            errors.append(TemplateValidationError(
-                field="parameters",
-                error="No parameters defined (minimum 1 required)",
-                suggestion="Add parameter table with: name, type, required, example, description"
-            ))
-        
-        # Check domain tags
-        if len(template.domain_tags) < 1:
-            errors.append(TemplateValidationError(
-                field="domain_tags",
-                error="No domain tags specified (minimum 1 required)",
-                suggestion="Add relevant tags: telecom, fft, encryption, drone, etc."
-            ))
-        
-        # Check JSON Schema
-        if not template.json_schema.get("type"):
-            errors.append(TemplateValidationError(
-                field="json_schema",
-                error="JSON Schema missing 'type' field",
-                suggestion="Add 'type' field (e.g., 'object', 'array')"
-            ))
-        
-        # Check if template can generate datasets (requires 'approved' status)
-        can_generate = template.status == TemplateStatus.APPROVED.value
-        
-        if template.status == TemplateStatus.DRAFT.value:
-            warnings.append("Template is in 'draft' status. Submit for review to enable dataset generation.")
-        elif template.status == TemplateStatus.REVIEW.value:
-            warnings.append("Template is under expert review. Waiting for approval.")
-        elif template.status == TemplateStatus.REJECTED.value:
-            warnings.append("Template was rejected. Please revise and re-submit.")
-        
-        is_valid = len(errors) == 0
-        
-        return TemplateValidationResponse(
-            is_valid=is_valid,
-            errors=errors,
-            warnings=warnings,
-            can_generate_dataset=can_generate
-        )
-        
+        return _validate_template_fields(template, detailed=True)
+
     except HTTPException:
         raise
     except Exception as e:
