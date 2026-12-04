@@ -13,7 +13,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ============= ENUMS FOR ENTERPRISE TEMPLATE BUILDER =============
 
@@ -134,88 +134,77 @@ class TemplateResponse(BaseModel):
         description="Domain/context tags"
     )
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
 
 # ============= PARAMETER SCHEMAS =============
 
 class ParameterCreate(BaseModel):
     """Create API parameter"""
+    model_config = ConfigDict(populate_by_name=True)
+
     template_id: str = Field(..., alias="t_id")
     name: Optional[str] = Field(None, description="Parameter name")
     type: Optional[str] = Field(None, description="Parameter type")
     description: Optional[str] = Field(None, description="Parameter description")
-    
-    class Config:
-        populate_by_name = True
 
 
 class ParameterResponse(BaseModel):
     """Parameter response"""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     parameter_id: str
     user_id: str
     template_id: str = Field(..., alias="t_id")
     name: Optional[str] = None
     type: Optional[str] = None
     description: Optional[str] = None
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
 
 
 # ============= EXPECTED RESPONSE SCHEMAS =============
 
 class ExpectedResponseCreate(BaseModel):
     """Create expected response"""
+    model_config = ConfigDict(populate_by_name=True)
+
     template_id: str = Field(..., alias="t_id")
     status: Optional[int] = Field(None, description="HTTP status code")
     fields: Optional[Dict[str, Any]] = Field(None, description="Response fields (JSONB)")
-    
-    class Config:
-        populate_by_name = True
 
 
 class ExpectedResponseResponse(BaseModel):
     """Expected response"""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     response_id: str
     user_id: str
     template_id: str = Field(..., alias="t_id")
     status: Optional[int] = None
     fields: Optional[Dict[str, Any]] = None
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
 
 
 # ============= METADATA SCHEMAS =============
 
 class MetadataCreate(BaseModel):
     """Create metadata"""
+    model_config = ConfigDict(populate_by_name=True)
+
     template_id: str = Field(..., alias="t_id")
     confidence: Optional[float] = Field(None, description="Confidence score")
     remarks: Optional[str] = Field(None, description="Additional remarks")
-    
-    class Config:
-        populate_by_name = True
 
 
 class MetadataResponse(BaseModel):
     """Metadata response"""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     metadata_id: str
     user_id: str
     template_id: str = Field(..., alias="t_id")
     confidence: Optional[float] = None
     remarks: Optional[str] = None
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
 
 
 # ============= ENTERPRISE TEMPLATE BUILDER SCHEMAS =============
@@ -450,9 +439,8 @@ class EnterpriseTemplateResponse(BaseModel):
     
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TemplateSubmitForReview(BaseModel):

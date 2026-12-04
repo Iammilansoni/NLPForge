@@ -11,18 +11,6 @@ _env_file = _backend_dir / ".env"
 load_dotenv(_env_file)
 
 
-def _require_env(key: str, description: str = None) -> str:
-    """Get required environment variable or raise error."""
-    value = os.getenv(key)
-    if not value:
-        desc = f" ({description})" if description else ""
-        raise ValueError(
-            f"❌ REQUIRED: {key} must be set in environment variables{desc}.\n"
-            f"Add to Backend/.env: {key}=<your_value>"
-        )
-    return value
-
-
 class Settings:
     app_name = "NLPForge API"
     app_version = "0.1.0"

@@ -13,7 +13,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ============= ENUMS =============
 
@@ -78,26 +78,23 @@ class EmbeddingError(BaseModel):
 
 class EmbeddingCreate(BaseModel):
     """Create embedding metadata"""
+    model_config = ConfigDict(populate_by_name=True)
+
     template_id: Optional[str] = Field(None, alias="t_id")
     csv_id: Optional[str] = Field(None, description="CSV data ID")
     redis_key: str = Field(..., description="Redis key for vector storage")
-    
-    class Config:
-        populate_by_name = True
 
 
 class EmbeddingResponse(BaseModel):
     """Embedding response"""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     emb_id: str
     user_id: str
     template_id: Optional[str] = Field(None, alias="t_id")
     csv_id: Optional[str] = None
     redis_key: str
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
 
 
 # ============= DATASET MODELS =============
@@ -128,9 +125,8 @@ class DatasetInfo(BaseModel):
     # Generation info
     generated_with_llm: Optional[str] = None
     scenario_distribution: Optional[Dict[str, float]] = None
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class DatasetEmbeddingStatus(BaseModel):
@@ -211,13 +207,12 @@ class SearchDatasetRequest(BaseModel):
 
 class VectorSearchRequest(BaseModel):
     """Vector search request (simple)"""
+    model_config = ConfigDict(populate_by_name=True)
+
     query: str = Field(..., min_length=1, description="Search query")
     top_k: int = Field(default=5, ge=1, le=50, description="Number of results")
     user_id: Optional[str] = Field(None, description="Filter by user")
     template_id: Optional[str] = Field(None, description="Filter by template")
-    
-    class Config:
-        populate_by_name = True
 
 
 # ============= RESPONSE MODELS =============
@@ -342,6 +337,5 @@ class EmbeddingTask(BaseModel):
     # State
     created_at: datetime
     started_at: Optional[datetime] = None
-    
-    class Config:
-        from_attributes = True
+
+    model_config = ConfigDict(from_attributes=True)

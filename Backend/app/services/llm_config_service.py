@@ -33,7 +33,7 @@ from uuid import UUID
 # =============================================================================
 # PYDANTIC SCHEMAS
 # =============================================================================
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +52,22 @@ from app.llm.providers.base import (
 from app.models.database_models import LLMProviderConfig, UserSettings
 
 
+def _validate_config_name(v: str) -> str:
+    if not re.match(r'^[\w\s\-\.\(\)]+$', v):
+        raise ValueError(
+            'Name can only contain letters, numbers, spaces, hyphens, dots, and parentheses'
+        )
+    return v.strip()
+
+
+def _validate_config_model_name(v: str) -> str:
+    if not re.match(r'^[\w\s\-\.:/@]+$', v):
+        raise ValueError(
+            'Model name can only contain letters, numbers, spaces, hyphens, dots, colons, slashes, and @'
+        )
+    return v.strip()
+
+
 class LLMProviderConfigCreate(BaseModel):
     """Schema for creating a new LLM config"""
     name: str = Field(..., min_length=1, max_length=100, description="User-friendly name")
@@ -62,17 +78,13 @@ class LLMProviderConfigCreate(BaseModel):
     model_type: str = Field(default="chat", description="Model capability type")
     config_params: Optional[Dict[str, Any]] = Field(default=None, description="Generation parameters")
     is_default: bool = Field(default=False, description="Set as default provider")
-    
+
     @field_validator('name')
     @classmethod
     def validate_name(cls, v: str) -> str:
         """Validate name contains only safe characters to prevent XSS/injection"""
-        if not re.match(r'^[\w\s\-\.\(\)]+$', v):
-            raise ValueError(
-                'Name can only contain letters, numbers, spaces, hyphens, dots, and parentheses'
-            )
-        return v.strip()
-    
+        return _validate_config_name(v)
+
     @field_validator('provider')
     @classmethod
     def validate_provider(cls, v: str) -> str:
@@ -80,16 +92,12 @@ class LLMProviderConfigCreate(BaseModel):
         if not re.match(r'^[a-z][a-z0-9_]*$', v.lower()):
             raise ValueError('Provider must be lowercase alphanumeric with underscores')
         return v.lower().strip()
-    
+
     @field_validator('model_name')
     @classmethod
     def validate_model_name(cls, v: str) -> str:
         """Validate model_name contains only safe characters"""
-        if not re.match(r'^[\w\s\-\.:/@]+$', v):
-            raise ValueError(
-                'Model name can only contain letters, numbers, spaces, hyphens, dots, colons, slashes, and @'
-            )
-        return v.strip()
+        return _validate_config_model_name(v)
 
 
 class LLMProviderConfigUpdate(BaseModel):
@@ -101,34 +109,24 @@ class LLMProviderConfigUpdate(BaseModel):
     model_type: Optional[str] = None
     config_params: Optional[Dict[str, Any]] = None
     is_active: Optional[bool] = None
-    
+
     @field_validator('name')
     @classmethod
     def validate_name(cls, v: Optional[str]) -> Optional[str]:
         """Validate name contains only safe characters"""
-        if v is None:
-            return v
-        if not re.match(r'^[\w\s\-\.\(\)]+$', v):
-            raise ValueError(
-                'Name can only contain letters, numbers, spaces, hyphens, dots, and parentheses'
-            )
-        return v.strip()
-    
+        return _validate_config_name(v) if v is not None else None
+
     @field_validator('model_name')
     @classmethod
     def validate_model_name(cls, v: Optional[str]) -> Optional[str]:
         """Validate model_name contains only safe characters"""
-        if v is None:
-            return v
-        if not re.match(r'^[\w\s\-\.:/@]+$', v):
-            raise ValueError(
-                'Model name can only contain letters, numbers, spaces, hyphens, dots, colons, slashes, and @'
-            )
-        return v.strip()
+        return _validate_config_model_name(v) if v is not None else None
 
 
 class LLMProviderConfigResponse(BaseModel):
     """Schema for API response"""
+    model_config = ConfigDict(from_attributes=True)
+
     config_id: UUID
     name: str
     provider: str
@@ -146,9 +144,6 @@ class LLMProviderConfigResponse(BaseModel):
     last_test_latency_ms: Optional[float]
     created_at: datetime
     updated_at: Optional[datetime]
-    
-    class Config:
-        from_attributes = True
 
 
 # =============================================================================
