@@ -14,7 +14,7 @@ Features:
 """
 
 import time
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import httpx
 
@@ -23,8 +23,6 @@ from app.llm.providers.base import (
     AuthenticationError,
     BaseLLMProvider,
     ConnectionTestResult,
-    ContextLengthError,
-    InvalidRequestError,
     LLMConfig,
     LLMResponse,
     ModelNotFoundError,
@@ -112,12 +110,7 @@ class OpenAIProvider(BaseLLMProvider):
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client"""
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.effective_base_url,
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._client
+        return await self._get_http_client()
     
     async def generate(
         self,
@@ -276,40 +269,12 @@ class OpenAIProvider(BaseLLMProvider):
     
     def _handle_error_response(self, response: httpx.Response):
         """Parse and raise appropriate exception for error responses"""
-        try:
-            error_data = response.json()
-            error_msg = error_data.get("error", {}).get("message", str(error_data))
-        except Exception:
-            error_msg = response.text
-        
-        status_code = response.status_code
-        
-        if status_code == 401:
-            raise AuthenticationError(f"Invalid API key: {error_msg}")
-        elif status_code == 403:
-            raise AuthenticationError(f"Access denied: {error_msg}")
-        elif status_code == 404:
-            raise ModelNotFoundError(f"Model not found: {error_msg}")
-        elif status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            retry_seconds = None
-            if retry_after:
-                try:
-                    retry_seconds = float(retry_after)
-                except ValueError:
-                    pass  # Retry-After may be a date string, ignore
-            raise RateLimitError(
-                f"Rate limit exceeded: {error_msg}",
-                retry_after=retry_seconds
-            )
-        elif status_code == 400:
-            if "context_length" in error_msg.lower():
-                raise ContextLengthError(error_msg)
-            raise InvalidRequestError(error_msg)
-        elif status_code >= 500:
-            raise TransientError(f"OpenAI server error ({status_code}): {error_msg}")
-        else:
-            raise ProviderError(f"OpenAI error ({status_code}): {error_msg}")
+        self._raise_http_error(
+            response,
+            provider_label="OpenAI",
+            auth_401_prefix="Invalid API key",
+            not_found_label="Model not found",
+        )
     
     async def test_connection(self) -> ConnectionTestResult:
         """
@@ -356,20 +321,6 @@ class OpenAIProvider(BaseLLMProvider):
                 error_code="CONNECTION_ERROR",
             )
     
-    async def close(self):
-        """Close the HTTP client"""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
-
-    async def __aenter__(self):
-        """Async context manager entry"""
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Async context manager exit"""
-        await self.close()
-
     def __del__(self):
         """Cleanup on deletion - best effort, no guarantees"""
         # Note: __del__ is unreliable for async cleanup

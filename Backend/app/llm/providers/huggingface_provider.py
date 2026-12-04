@@ -19,7 +19,7 @@ Features:
 import json
 import time
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import httpx
 
@@ -28,8 +28,6 @@ from app.llm.providers.base import (
     AuthenticationError,
     BaseLLMProvider,
     ConnectionTestResult,
-    ContextLengthError,
-    InvalidRequestError,
     LLMConfig,
     LLMResponse,
     ModelNotFoundError,
@@ -152,18 +150,7 @@ class HuggingFaceProvider(BaseLLMProvider):
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client"""
-        if self._client is None or self._client.is_closed:
-            # For custom endpoints, use as-is; for serverless, build model URL
-            if self.base_url:
-                base = self.base_url
-            else:
-                base = self.default_base_url
-            
-            self._client = httpx.AsyncClient(
-                base_url=base,
-                timeout=httpx.Timeout(self.timeout),
-            )
-        return self._client
+        return await self._get_http_client(base_url=self.base_url or self.default_base_url)
     
     def _get_endpoint_url(self) -> str:
         """Get the appropriate endpoint URL based on endpoint type"""
@@ -473,60 +460,25 @@ class HuggingFaceProvider(BaseLLMProvider):
             raise TransientError(f"Network error during streaming: {e}")
 
     async def _handle_error_response(self, response: httpx.Response, error_data: Optional[str] = None):
-        """Parse and raise appropriate exception for error responses
-        
-        Args:
-            response: The HTTP response object
-            error_data: Pre-read error data (optional, avoids re-reading body)
-        """
-        try:
-            # Use pre-read error_data if provided, otherwise try to parse response
-            if error_data is not None:
-                import json
-                try:
-                    parsed_data = json.loads(error_data)
-                    error_msg = parsed_data.get("error", str(parsed_data))
-                except (json.JSONDecodeError, TypeError):
-                    error_msg = error_data
-            else:
-                parsed_data = response.json()
-                error_msg = parsed_data.get("error", str(parsed_data))
-            
-            # Extract more details if available
-            if isinstance(error_msg, dict):
-                error_msg = error_msg.get("message", str(error_msg))
-        except Exception:
-            error_msg = error_data or response.text or f"HTTP {response.status_code}"
-        
-        status_code = response.status_code
-        error_lower = error_msg.lower()
-        
-        if status_code == 401:
-            raise AuthenticationError(f"Invalid HuggingFace API key: {error_msg}")
-        elif status_code == 403:
-            raise AuthenticationError(f"Access denied: {error_msg}")
-        elif status_code == 404:
-            raise ModelNotFoundError(f"Model not found: {error_msg}")
-        elif status_code == 429:
-            raise RateLimitError(f"Rate limit exceeded: {error_msg}")
-        elif status_code == 400:
-            # Check for specific error types
-            if "length" in error_lower or "tokens" in error_lower or "too long" in error_lower:
-                raise ContextLengthError(error_msg)
-            elif "input" in error_lower:
-                raise InvalidRequestError(error_msg)
-            raise InvalidRequestError(error_msg)
-        elif status_code == 503:
-            # Model loading or unavailable
-            if "loading" in error_lower:
+        """Parse and raise appropriate exception for error responses"""
+        error_msg = self._extract_error_message(response, raw_text=error_data)
+        if response.status_code == 503:
+            if "loading" in error_msg.lower():
                 estimated_time = self._extract_estimated_time(error_msg)
-                msg = f"Model loading, estimated time: {estimated_time}s" if estimated_time else "Model loading, please retry"
+                msg = (
+                    f"Model loading, estimated time: {estimated_time}s"
+                    if estimated_time
+                    else "Model loading, please retry"
+                )
                 raise TransientError(msg)
             raise TransientError(f"Service unavailable: {error_msg}")
-        elif status_code in (500, 502, 504):
-            raise TransientError(f"HuggingFace server error ({status_code}): {error_msg}")
-        else:
-            raise ProviderError(f"HuggingFace error ({status_code}): {error_msg}")
+
+        self._raise_http_error(
+            response,
+            provider_label="HuggingFace",
+            auth_401_prefix="Invalid HuggingFace API key",
+            error_msg=error_msg,
+        )
     
     def _extract_estimated_time(self, error_msg: str) -> Optional[int]:
         """Extract estimated loading time from error message"""
@@ -595,22 +547,3 @@ class HuggingFaceProvider(BaseLLMProvider):
                 message=f"Connection failed: {e}",
                 error_code="CONNECTION_ERROR",
             )
-    
-    async def _async_sleep(self, seconds: float):
-        """Async sleep helper for retries"""
-        import asyncio
-        await asyncio.sleep(seconds)
-    
-    async def close(self):
-        """Close the HTTP client"""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
-    
-    async def __aenter__(self):
-        """Async context manager entry"""
-        return self
-    
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Async context manager exit"""
-        await self.close()
