@@ -25,25 +25,14 @@ from slowapi.errors import RateLimitExceeded
 from app.core.config import REDIS_HOST, REDIS_PASSWORD, REDIS_PORT, settings
 from app.core.context_vars import request_id_ctx, trace_id_ctx
 from app.core.exceptions import (
-    AuthenticationError,
-    AuthorizationError,
-    DatabaseError,
     ErrorCategory,
     ErrorCode,
-    ExternalServiceError,
-    InternalError,
     NLPForgeError,
-    NotFoundError,
-    RateLimitError,
-    RedisError,
 )
-from app.core.exceptions import (
-    ValidationError as NLPValidationError,
-)
-from app.core.logger import log_error, log_event, log_shutdown, log_startup, logger
+from app.core.logger import log_event, log_shutdown, log_startup, logger
 from app.core.postgres import db_manager
 from app.core.tracing import TracingMiddleware
-from app.models.schemas.common_schemas import ErrorDetail, ErrorResponse, make_error_response
+from app.models.schemas.common_schemas import ErrorDetail, ErrorResponse
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -551,7 +540,7 @@ def create_app() -> FastAPI:
     @app.websocket("/ws/system-logs")
     async def websocket_endpoint(websocket: WebSocket, token: str = None):
         from app.core.log_manager import log_manager
-        from app.core.security import verify_token
+        from app.services.auth_service import AuthService
 
         logger.debug("WebSocket connection attempt", extra={"extra": {
             "event_name": "ws_connect_attempt", "token_present": bool(token),
@@ -572,18 +561,16 @@ def create_app() -> FastAPI:
                 pass
             return
 
-        user_id = None
-        try:
-            payload  = verify_token(token)
-            user_id  = payload.get("sub")
-        except Exception as exc:
-            logger.warning(f"WebSocket token verification failed: {type(exc).__name__}")
+        payload = AuthService.decode_token(token)
+        if not payload:
+            logger.warning("WebSocket token verification failed")
             try:
                 await websocket.send_json({"error": "Authentication failed", "detail": "Invalid or expired token"})
                 await websocket.close(code=4001)
             except Exception:
                 pass
             return
+        user_id = payload.get("sub")
 
         if not user_id:
             logger.error("WebSocket: user_id missing from token payload")

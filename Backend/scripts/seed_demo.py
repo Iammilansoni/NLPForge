@@ -84,11 +84,8 @@ async def ensure_demo_user() -> None:
     app.tenant_id, but the user row itself must exist before any tenant context
     can reference it.
     """
-    # NOT app.core.security.get_password_hash: the actual login endpoints
-    # (AuthService.verify_password) use a SHA-256-prehash + bcrypt scheme to
-    # dodge bcrypt's 72-byte limit, incompatible with core.security's plain
-    # bcrypt hash. Hashing with the wrong one silently locks the demo user
-    # out with "Incorrect password".
+    # Use AuthService so password hashing matches login verification
+    # (SHA-256 pre-hash + bcrypt to stay under bcrypt's 72-byte limit).
     from app.services.auth_service import AuthService
 
     async with AsyncSessionLocal() as db:

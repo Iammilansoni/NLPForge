@@ -5,7 +5,7 @@ Authentication API endpoints — HttpOnly cookie-based JWT architecture
 from datetime import timedelta
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +28,6 @@ from app.models.schemas.auth_schemas import (
     GoogleAuthRequest,
     PromoteExpertRequest,
     ResetPasswordRequest,
-    Token,
     UserCreate,
     UserLogin,
     UserResponse,
@@ -38,6 +37,78 @@ from app.services.audit_service import log_audit_event
 from app.services.auth_service import ACCESS_TOKEN_EXPIRE_MINUTES, AuthService, get_auth_service
 
 router = APIRouter()
+
+
+def _issue_session_response(
+    auth_service: AuthService,
+    user: User,
+    extra: Optional[dict] = None,
+) -> JSONResponse:
+    """Mint access + refresh tokens, set HttpOnly cookies, and return serialized user JSON."""
+    access_token = auth_service.create_access_token(
+        data={"sub": str(user.u_id)},
+        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    refresh_token = auth_service.create_refresh_token(data={"sub": str(user.u_id)})
+    body = {"user": UserResponse.model_validate(user).model_dump(mode="json")}
+    if extra:
+        body.update(extra)
+    response = JSONResponse(content=body)
+    set_auth_cookies(response, access_token, refresh_token)
+    return response
+
+
+async def _authenticate_credentials(
+    db: AsyncSession,
+    auth_service: AuthService,
+    email: str,
+    password: str,
+    *,
+    www_authenticate: bool = False,
+) -> User:
+    """Verify email, password, and email-verified state or raise HTTP 401/403."""
+    headers = {"WWW-Authenticate": "Bearer"} if www_authenticate else None
+    user = await auth_service.get_user_by_email(db, email=email)
+    if not user:
+        logger.warning(f"Login failed: Email not registered ({email})")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Email is not registered",
+            headers=headers,
+        )
+    if not user.password:
+        # Google-only accounts have no local password hash to check against.
+        logger.warning(f"Login failed: no password set (Google-only account) ({email})")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account signs in with Google. Use 'Continue with Google'.",
+            headers=headers,
+        )
+    if not auth_service.verify_password(password, user.password):
+        logger.warning(f"Login failed: Incorrect password for {email}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect password",
+            headers=headers,
+        )
+    if not user.email_verified:
+        logger.warning(f"Login failed: Email not verified ({email})")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email not verified. Please verify your email before logging in.",
+        )
+    return user
+
+
+def _validate_password_strength(password: str) -> None:
+    checks = (
+        (any(c.isupper() for c in password), "Password must contain at least one uppercase letter"),
+        (any(c.islower() for c in password), "Password must contain at least one lowercase letter"),
+        (any(c.isdigit() for c in password), "Password must contain at least one digit"),
+    )
+    for ok, message in checks:
+        if not ok:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
 
 
 async def get_current_user(
@@ -209,25 +280,12 @@ async def register(
         # Client can request OTP resend explicitly via API
     
     logger.info(f"User registered: {user.email} (verification OTP sent)")
-    
-    # Create access token
-    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = auth_service.create_access_token(
-        data={"sub": str(user.u_id)},
-        expires_delta=access_token_expires
-    )
-    refresh_token = auth_service.create_refresh_token(
-        data={"sub": str(user.u_id)}
-    )
 
-    response = JSONResponse(
-        content={
-            "user": UserResponse.model_validate(user).model_dump(mode="json"),
-            "verification": email_service.delivery(otp),
-        }
+    return _issue_session_response(
+        auth_service,
+        user,
+        extra={"verification": email_service.delivery(otp)},
     )
-    set_auth_cookies(response, access_token, refresh_token)
-    return response
 
 
 @router.post("/login")
@@ -242,44 +300,16 @@ async def login(
     Login (OAuth2 form). Tokens are set as HttpOnly cookies — NOT returned in body.
     Response body contains only non-sensitive user info.
     """
-    user = await auth_service.get_user_by_email(db, email=form_data.username)
-    if not user:
-        logger.warning(f"Login failed: Email not registered ({form_data.username})")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="Email is not registered",
-                            headers={"WWW-Authenticate": "Bearer"})
-    
-    if not user.password:
-        logger.warning(f"Login failed: no password set (Google-only account) ({form_data.username})")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="This account signs in with Google. Use 'Continue with Google'.",
-                            headers={"WWW-Authenticate": "Bearer"})
-
-    if not auth_service.verify_password(form_data.password, user.password):
-        logger.warning(f"Login failed: Incorrect password for {form_data.username}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="Incorrect password",
-                            headers={"WWW-Authenticate": "Bearer"})
-
-    if not user.email_verified:
-        logger.warning(f"Login failed: Email not verified ({form_data.username})")
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Email not verified. Please verify your email before logging in.")
-
-    access_token = auth_service.create_access_token(
-        data={"sub": str(user.u_id)},
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    user = await _authenticate_credentials(
+        db, auth_service, form_data.username, form_data.password, www_authenticate=True
     )
-    refresh_token = auth_service.create_refresh_token(data={"sub": str(user.u_id)})
 
     logger.info(f"User logged in: {user.email}")
     await log_audit_event(db, action="login", user_id=user.u_id,
                           ip_address=request.client.host if request.client else None,
                           resource_type="user", resource_id=str(user.u_id))
 
-    response = JSONResponse(content={"user": UserResponse.model_validate(user).model_dump(mode="json")})
-    set_auth_cookies(response, access_token, refresh_token)
-    return response
+    return _issue_session_response(auth_service, user)
 
 
 @router.post("/login/json")
@@ -291,42 +321,14 @@ async def login_json(
     auth_service: AuthService = Depends(get_auth_service),
 ):
     """Login with JSON body. Tokens set as HttpOnly cookies."""
-    user = await auth_service.get_user_by_email(db, email=user_data.email)
-    if not user:
-        logger.warning(f"Login failed: Email not registered ({user_data.email})")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="Email is not registered")
-    
-    if not user.password:
-        # Google-only account: no local password hash to check against.
-        logger.warning(f"Login failed: no password set (Google-only account) ({user_data.email})")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="This account signs in with Google. Use 'Continue with Google'.")
-
-    if not auth_service.verify_password(user_data.password, user.password):
-        logger.warning(f"Login failed: Incorrect password for {user_data.email}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail="Incorrect password")
-
-    if not user.email_verified:
-        logger.warning(f"Login failed: Email not verified ({user_data.email})")
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Email not verified. Please verify your email before logging in.")
-
-    access_token = auth_service.create_access_token(
-        data={"sub": str(user.u_id)},
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = auth_service.create_refresh_token(data={"sub": str(user.u_id)})
+    user = await _authenticate_credentials(db, auth_service, user_data.email, user_data.password)
 
     logger.info(f"User logged in: {user.email}")
     await log_audit_event(db, action="login_json", user_id=user.u_id,
                           ip_address=request.client.host if request.client else None,
                           resource_type="user", resource_id=str(user.u_id))
 
-    response = JSONResponse(content={"user": UserResponse.model_validate(user).model_dump(mode="json")})
-    set_auth_cookies(response, access_token, refresh_token)
-    return response
+    return _issue_session_response(auth_service, user)
 
 
 @router.post("/google")
@@ -410,20 +412,12 @@ async def google_auth(
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
 
-    access_token = auth_service.create_access_token(
-        data={"sub": str(user.u_id)},
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = auth_service.create_refresh_token(data={"sub": str(user.u_id)})
-
     logger.info(f"User logged in via Google: {user.email}")
     await log_audit_event(db, action="login_google", user_id=user.u_id,
                           ip_address=request.client.host if request.client else None,
                           resource_type="user", resource_id=str(user.u_id))
 
-    response = JSONResponse(content={"user": UserResponse.model_validate(user).model_dump(mode="json")})
-    set_auth_cookies(response, access_token, refresh_token)
-    return response
+    return _issue_session_response(auth_service, user)
 
 
 @router.get("/me", response_model=UserResponse)
@@ -711,24 +705,8 @@ async def reset_password(
             detail="User not found"
         )
     
-    # Validate password strength
-    password = reset_data.new_password
-    if not any(c.isupper() for c in password):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must contain at least one uppercase letter"
-        )
-    if not any(c.islower() for c in password):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must contain at least one lowercase letter"
-        )
-    if not any(c.isdigit() for c in password):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must contain at least one digit"
-        )
-    
+    _validate_password_strength(reset_data.new_password)
+
     # Hash new password and update user
     new_password_hash = auth_service.hash_password(reset_data.new_password)
     
@@ -826,12 +804,6 @@ async def refresh_access_token(
     if user is None:
         raise _unauth
 
-    new_access  = auth_service.create_access_token(
-        data={"sub": str(user.u_id)},
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    new_refresh = auth_service.create_refresh_token(data={"sub": str(user.u_id)})
-
     # SECURITY: refresh tokens are one-time use - revoke the one just spent
     # so a stolen (already-used) refresh token cannot mint new sessions.
     if payload.get("jti") and payload.get("exp"):
@@ -839,9 +811,7 @@ async def refresh_access_token(
 
     logger.info(f"Token rotated for user: {user.email}")
 
-    response = JSONResponse(content={"user": UserResponse.model_validate(user).model_dump(mode="json")})
-    set_auth_cookies(response, new_access, new_refresh)
-    return response
+    return _issue_session_response(auth_service, user)
 
 
 @router.post("/logout")

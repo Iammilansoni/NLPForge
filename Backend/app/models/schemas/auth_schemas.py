@@ -6,37 +6,42 @@ Matches: users table
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, EmailStr, Field, validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationInfo, field_validator
+
+
+def _check_passwords_match(confirm: str, info: ValidationInfo, field: str = "password") -> str:
+    if field in info.data and confirm != info.data[field]:
+        raise ValueError("Passwords do not match")
+    return confirm
 
 
 class UserBase(BaseModel):
     """Base user schema"""
+    model_config = ConfigDict(populate_by_name=True)
+
     email: EmailStr
     username: str = Field(..., min_length=3, max_length=50, alias="user_name")
-    
-    class Config:
-        populate_by_name = True
 
 
 class UserCreate(UserBase):
     """User registration schema"""
     password: str = Field(..., min_length=8, max_length=100)
     confirm_password: str = Field(..., min_length=8, max_length=100)
-    
-    @validator('confirm_password')
-    def passwords_match(cls, v, values):
-        if 'password' in values and v != values['password']:
-            raise ValueError('Passwords do not match')
-        return v
-    
-    @validator('password')
-    def password_strength(cls, v):
+
+    @field_validator("confirm_password")
+    @classmethod
+    def passwords_match(cls, v: str, info: ValidationInfo) -> str:
+        return _check_passwords_match(v, info, "password")
+
+    @field_validator("password")
+    @classmethod
+    def password_strength(cls, v: str) -> str:
         if not any(c.isupper() for c in v):
-            raise ValueError('Password must contain at least one uppercase letter')
+            raise ValueError("Password must contain at least one uppercase letter")
         if not any(c.islower() for c in v):
-            raise ValueError('Password must contain at least one lowercase letter')
+            raise ValueError("Password must contain at least one lowercase letter")
         if not any(c.isdigit() for c in v):
-            raise ValueError('Password must contain at least one digit')
+            raise ValueError("Password must contain at least one digit")
         return v
 
 
@@ -54,17 +59,15 @@ class GoogleAuthRequest(BaseModel):
 
 class UserResponse(BaseModel):
     """User response schema"""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
     user_id: str
     email: EmailStr
     username: str
     is_expert: bool = False
     is_admin: bool = False
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
-        populate_by_name = True
-    
+
     @classmethod
     def model_validate(cls, obj):
         """Custom validation to handle UUID conversion"""
@@ -118,12 +121,11 @@ class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str = Field(..., min_length=8, max_length=100)
     confirm_password: str = Field(..., min_length=8, max_length=100)
-    
-    @validator('confirm_password')
-    def passwords_match(cls, v, values):
-        if 'new_password' in values and v != values['new_password']:
-            raise ValueError('Passwords do not match')
-        return v
+
+    @field_validator("confirm_password")
+    @classmethod
+    def passwords_match(cls, v: str, info: ValidationInfo) -> str:
+        return _check_passwords_match(v, info, "new_password")
 
 
 class ChangePasswordRequest(BaseModel):
@@ -131,12 +133,11 @@ class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=8, max_length=100)
     confirm_password: str = Field(..., min_length=8, max_length=100)
-    
-    @validator('confirm_password')
-    def passwords_match(cls, v, values):
-        if 'new_password' in values and v != values['new_password']:
-            raise ValueError('Passwords do not match')
-        return v
+
+    @field_validator("confirm_password")
+    @classmethod
+    def passwords_match(cls, v: str, info: ValidationInfo) -> str:
+        return _check_passwords_match(v, info, "new_password")
 
 
 class VerifyEmailRequest(BaseModel):
