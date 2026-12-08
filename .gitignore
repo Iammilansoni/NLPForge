@@ -27,6 +27,7 @@ out/
 evals/results/per_query.json
 
 # Editor / IDE / OS
+.vscode/
 .DS_Store
 Thumbs.db
 .idea/

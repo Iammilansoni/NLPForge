@@ -179,7 +179,8 @@ Index(
     "idx_llm_configs_user_single_default",
     LLMProviderConfig.u_id,
     unique=True,
-    postgresql_where=(LLMProviderConfig.is_default == 1)
+    postgresql_where=(LLMProviderConfig.is_default == 1),
+    sqlite_where=(LLMProviderConfig.is_default == 1),
 )
 
 

@@ -2,8 +2,6 @@ name: CI
 
 on:
   push:
-    # v2-ai-harness carries the active refactor, so it needs the same gates as
-    # main. Without it here the branch pushed with zero CI coverage.
     branches: [main, develop, v2-ai-harness]
   pull_request:
     branches: [main]
@@ -99,11 +97,11 @@ jobs:
           # Second boot must be a no-op, not a failure.
           python init_db_direct.py
           python scripts/run_migrations.py
-      - name: Model catalogue lifecycle tests
+      - name: Model catalogue & pgvector API integration tests
         env:
           DATABASE_URL: postgresql+asyncpg://nlpforge:ci_password@localhost:5432/nlpforge
           ALLOW_DESTRUCTIVE_DB_TESTS: nlpforge
-        run: pytest tests/integration/test_model_catalog.py -m integration -v --timeout=120
+        run: pytest tests/integration/test_model_catalog.py tests/integration/test_pgvector_query_api.py -m integration -v --timeout=120
       - name: Create a non-superuser application role
         run: |
           psql -h localhost -U nlpforge -d nlpforge -c "CREATE ROLE app_ci LOGIN PASSWORD 'app_ci' NOSUPERUSER NOBYPASSRLS"

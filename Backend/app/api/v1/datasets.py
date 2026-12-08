@@ -122,9 +122,14 @@ async def _get_owned_dataset(
     detail: str = "Dataset not found",
 ) -> Dataset:
     """Fetch a dataset scoped to `user_id` or raise 404."""
+    try:
+        parsed_id = UUID(dataset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid dataset ID format") from exc
+
     result = await db.execute(
         select(Dataset).where(
-            Dataset.dataset_id == UUID(dataset_id),
+            Dataset.dataset_id == parsed_id,
             Dataset.u_id == user_id,
         )
     )
@@ -377,10 +382,17 @@ async def generate_dataset(
     try:
         # ============== TEMPLATE APPROVAL CHECK ==============
         if dataset_request.template_id:
+            try:
+                template_uuid = UUID(dataset_request.template_id)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid template_id UUID format"
+                ) from exc
+
             # Query template and metadata (ENFORCE MULTI-TENANT ISOLATION)
             result = await db.execute(
                 select(Template).where(
-                    Template.t_id == dataset_request.template_id,
+                    Template.t_id == template_uuid,
                     Template.u_id == current_user.u_id  # Prevent cross-tenant access
                 )
             )
@@ -393,7 +405,7 @@ async def generate_dataset(
             
             # Check metadata approval status
             metadata_result = await db.execute(
-                select(Metadata).where(Metadata.t_id == dataset_request.template_id)
+                select(Metadata).where(Metadata.t_id == template_uuid)
             )
             metadata = metadata_result.scalar_one_or_none()
             if not metadata:
@@ -426,7 +438,7 @@ async def generate_dataset(
 
             # ── Load template data now (while we have the DB session) ──────────
             params_result = await db.execute(
-                select(Parameter).where(Parameter.t_id == dataset_request.template_id)
+                select(Parameter).where(Parameter.t_id == template_uuid)
             )
             parameters = params_result.scalars().all()
 
