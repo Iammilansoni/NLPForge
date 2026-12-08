@@ -400,7 +400,7 @@ async def update_draft_template(
     Only works for templates in 'draft' or 'rejected' status.
     """
     try:
-        template = await _get_owned_template(db, UUID(template_id), current_user.u_id)
+        template = await _get_owned_template(db, validate_uuid(template_id), current_user.u_id)
         metadata = await _find_owned_metadata(db, template.t_id, current_user.u_id)
 
         editable_statuses = [TemplateStatus.DRAFT.value, TemplateStatus.REJECTED.value]
@@ -638,7 +638,7 @@ async def update_template(
     Once submitted for review or approved, create a new version instead.
     """
     try:
-        template = await _get_owned_template(db, UUID(template_id), current_user.u_id)
+        template = await _get_owned_template(db, validate_uuid(template_id), current_user.u_id)
         metadata = await _find_owned_metadata(db, template.t_id, current_user.u_id)
 
         editable_statuses = [TemplateStatus.DRAFT.value, TemplateStatus.REJECTED.value]
@@ -737,7 +737,7 @@ async def delete_template(
         # Get template
         result = await db.execute(
             select(Template).where(
-                Template.t_id == UUID(template_id),
+                Template.t_id == validate_uuid(template_id),
                 Template.u_id == current_user.u_id
             )
         )
@@ -893,105 +893,89 @@ async def _validate_template_internal(
 
 # ============= APPROVAL WORKFLOW =============
 
-@router.post("/{template_id}/submit", response_model=TemplateApprovalResponse)
-@limiter.limit("30/minute")  # Rate limit: 30 submissions per minute per IP
-async def submit_template_for_review(
+async def _submit_review_impl(
     template_id: str,
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Submit template for expert review (simplified endpoint)
-    
-    RATE LIMIT: 30 submissions per minute per IP
-    
-    Changes status from 'draft' or 'rejected' to 'review'.
-    Template cannot be edited while in review.
-    """
+    db: AsyncSession,
+    current_user: User,
+    comments: Optional[str] = None,
+) -> TemplateApprovalResponse:
+    """Shared implementation for template review submission routes."""
     try:
-        # Get template to verify ownership
+        validated_id = validate_uuid(template_id)
         template_result = await db.execute(
             select(Template).where(
-                Template.t_id == UUID(template_id),
-                Template.u_id == current_user.u_id
+                Template.t_id == validated_id,
+                Template.u_id == current_user.u_id,
             )
         )
         template = template_result.scalar_one_or_none()
-        
         if not template:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found or access denied"
+                detail="Template not found or access denied",
             )
-        
-        # Validate template with strict requirements
+
         validation = await _validate_template_internal(template_id, db, current_user)
-        
         if not validation.is_valid:
-            # Build readable error message
-            error_messages = [f"• {err.field}: {err.error}" for err in validation.errors]
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "message": "Template validation failed. Please fix the following issues:",
-                    "errors": error_messages,
-                    "warnings": validation.warnings
-                }
+                    "errors": [f"• {err.field}: {err.error}" for err in validation.errors],
+                    "warnings": validation.warnings,
+                },
             )
-        
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template metadata not found"
-            )
-        
+
+        metadata = await _get_owned_metadata(db, validated_id, current_user.u_id)
         if metadata.status not in [TemplateStatus.DRAFT.value, TemplateStatus.REJECTED.value]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot submit template with status '{metadata.status}'. Only 'draft' or 'rejected' templates can be submitted."
+                detail=f"Cannot submit template with status '{metadata.status}'. Only 'draft' or 'rejected' templates can be submitted.",
             )
-        
-        # Update status
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         metadata.status = TemplateStatus.REVIEW.value
-        metadata.submitted_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-        
+        metadata.submitted_at = now
+        metadata.updated_at = now
+        if comments:
+            metadata.remarks = comments
         await db.commit()
-        
+
         logger.info(f"Template submitted for review: {template_id} by user {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        await audit_service.log_template_submitted_for_review(
+        await get_audit_service().log_template_submitted_for_review(
             db=db,
             user_id=current_user.u_id,
-            template_id=UUID(template_id),
+            template_id=validated_id,
             template_name=template.api_name,
-            request=request
+            request=request,
         )
-        
         return TemplateApprovalResponse(
             template_id=template_id,
             status=TemplateStatus.REVIEW.value,
             message="Template submitted for expert review",
-            timestamp=datetime.now(timezone.utc)
+            timestamp=datetime.now(timezone.utc),
         )
-        
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error submitting template for review: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to submit template: {str(e)}"
+            detail=f"Failed to submit template: {str(e)}",
         )
+
+
+@router.post("/{template_id}/submit", response_model=TemplateApprovalResponse)
+@limiter.limit("30/minute")
+async def submit_template_for_review(
+    template_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Submit template for review."""
+    return await _submit_review_impl(template_id, request, db, current_user)
 
 
 @router.post("/{template_id}/submit-review", response_model=TemplateApprovalResponse)
@@ -1000,85 +984,12 @@ async def submit_for_review(
     submission_data: TemplateSubmitForReview,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Submit template for expert review
-    
-    Changes status from 'draft' to 'review'.
-    Template cannot be edited while in review.
-    """
-    try:
-        # Validate template
-        validation = await validate_template(template_id, db, current_user)
-        
-        if not validation.is_valid:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "message": "Template validation failed",
-                    "errors": [err.model_dump() for err in validation.errors],
-                    "warnings": validation.warnings
-                }
-            )
-        
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template metadata not found"
-            )
-        
-        if metadata.status != TemplateStatus.DRAFT.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Template already in '{metadata.status}' status. Only 'draft' templates can be submitted."
-            )
-        
-        # Update status
-        metadata.status = TemplateStatus.REVIEW.value
-        metadata.submitted_at = datetime.now(timezone.utc)
-        metadata.updated_at = datetime.now(timezone.utc)
-        
-        if submission_data.comments:
-            metadata.remarks = submission_data.comments
-        
-        await db.commit()
-        
-        logger.info(f"Template submitted for review: {template_id} by user {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_template_submitted_for_review(
-            db=db,
-            user_id=current_user.u_id,
-            template_id=UUID(template_id),
-            template_name=template.api_name if template else "Unknown",
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=TemplateStatus.REVIEW.value,
-            message="Template submitted for expert review",
-            timestamp=datetime.now(timezone.utc)
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error submitting template for review: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to submit template: {str(e)}"
-        )
+    """Submit template for review with optional comments."""
+    return await _submit_review_impl(
+        template_id, request, db, current_user, comments=submission_data.comments
+    )
 
 
 async def _approve_template_impl(
@@ -1091,7 +1002,7 @@ async def _approve_template_impl(
     expert_notes: Optional[str] = None,
     apply_metadata_fields: bool = False,
 ) -> TemplateApprovalResponse:
-    template_uuid = UUID(template_id)
+    template_uuid = validate_uuid(template_id)
     metadata = await _get_owned_metadata(db, template_uuid, current_user.u_id)
 
     if metadata.status == TemplateStatus.APPROVED.value:
@@ -1100,13 +1011,14 @@ async def _approve_template_impl(
             detail="Template is already approved",
         )
 
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
     metadata.status = TemplateStatus.APPROVED.value
     if apply_metadata_fields:
         metadata.confidence = confidence
         metadata.expert_notes = expert_notes
     metadata.approved_by = current_user.u_id
-    metadata.approved_at = datetime.now(timezone.utc)
-    metadata.updated_at = datetime.now(timezone.utc)
+    metadata.approved_at = now_naive
+    metadata.updated_at = now_naive
     await db.commit()
 
     logger.info(f"Template approved: {template_id} by expert {current_user.u_id}")
@@ -1140,7 +1052,7 @@ async def _reject_template_impl(
     improvement_suggestions: Optional[str] = None,
     message_sep: str = " - ",
 ) -> TemplateApprovalResponse:
-    template_uuid = UUID(template_id)
+    template_uuid = validate_uuid(template_id)
     metadata = await _get_owned_metadata(db, template_uuid, current_user.u_id)
 
     if metadata.status != TemplateStatus.REVIEW.value:
@@ -1149,13 +1061,14 @@ async def _reject_template_impl(
             detail=f"Template must be in 'review' status. Current status: '{metadata.status}'",
         )
 
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
     metadata.status = TemplateStatus.REJECTED.value
     metadata.remarks = f"REJECTED: {rejection_reason}"
     if improvement_suggestions:
         metadata.expert_notes = improvement_suggestions
     metadata.rejected_by = current_user.u_id
-    metadata.rejected_at = datetime.now(timezone.utc)
-    metadata.updated_at = datetime.now(timezone.utc)
+    metadata.rejected_at = now_naive
+    metadata.updated_at = now_naive
     await db.commit()
 
     logger.info(f"Template rejected: {template_id} by expert {current_user.u_id}")
@@ -1318,79 +1231,97 @@ async def reject_template(
         )
 
 
+async def _set_template_visibility(
+    template_id: str,
+    target_status: Optional[str],
+    request: Request,
+    db: AsyncSession,
+    current_user: User,
+) -> TemplateApprovalResponse:
+    """Shared implementation for disable, enable, and toggle-visibility routes."""
+    try:
+        validated_id = validate_uuid(template_id)
+        metadata = await _get_owned_metadata(db, validated_id, current_user.u_id)
+        template_name = await _get_template_name(db, validated_id)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        if target_status == TemplateStatus.DRAFT.value:
+            if metadata.status != TemplateStatus.APPROVED.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Template must be in 'approved' status to disable. Current status: '{metadata.status}'",
+                )
+            new_status = TemplateStatus.DRAFT.value
+            metadata.remarks = f"DISABLED: Template disabled by expert on {now.isoformat()}"
+            message = "Template disabled - reverted to draft status"
+            action = "template_disabled"
+            details = f"Template '{template_name}' disabled by expert"
+            extra = {"rejected_by": str(current_user.u_id)}
+        elif target_status == TemplateStatus.APPROVED.value:
+            if metadata.status != TemplateStatus.DRAFT.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Template must be in 'draft' status to enable. Current status: '{metadata.status}'",
+                )
+            new_status = TemplateStatus.APPROVED.value
+            metadata.remarks = f"ENABLED: Template re-enabled by expert on {now.isoformat()}"
+            message = "Template enabled - now available for dataset generation"
+            action = "template_enabled"
+            details = f"Template '{template_name}' re-enabled by expert"
+            extra = {"approved_by": str(current_user.u_id)}
+        else:
+            turning_off = metadata.status == TemplateStatus.APPROVED.value
+            new_status = TemplateStatus.DRAFT.value if turning_off else TemplateStatus.APPROVED.value
+            if not turning_off:
+                metadata.approved_by = current_user.u_id
+                metadata.approved_at = now
+            message = "Template hidden from dataset page" if turning_off else "Template now visible in dataset page"
+            action = "template_visibility_off" if turning_off else "template_visibility_on"
+            details = f"Template '{template_name}' visibility set to {'OFF' if turning_off else 'ON'}"
+            extra = {"approved_by": None if turning_off else str(current_user.u_id)}
+
+        metadata.status = new_status
+        metadata.updated_at = now
+        await db.commit()
+
+        await get_audit_service().log_action(
+            db=db,
+            action=action,
+            user_id=current_user.u_id,
+            resource_type="template",
+            resource_id=validated_id,
+            details=None if target_status is None else details,
+            metadata_={"details": details} if target_status is None else None,
+            request=request,
+        )
+        return TemplateApprovalResponse(
+            template_id=template_id,
+            status=new_status,
+            message=message,
+            timestamp=datetime.now(timezone.utc),
+            **extra,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating template visibility: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update template visibility: {str(e)}",
+        )
+
+
 @router.post("/{template_id}/disable", response_model=TemplateApprovalResponse)
 async def disable_template(
     template_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Disable an approved template (Expert users only)
-    
-    Changes status from 'approved' to 'draft', making it unavailable 
-    for dataset generation until re-approved.
-    
-    **Requires:** the caller owns the template (tenancy: nobody acts on another user's template)
-    """
-    try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        if metadata.status != TemplateStatus.APPROVED.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Template must be in 'approved' status to disable. Current status: '{metadata.status}'"
-            )
-        
-        # Disable template (revert to draft)
-        metadata.status = TemplateStatus.DRAFT.value
-        metadata.remarks = f"DISABLED: Template disabled by expert on {datetime.now(timezone.utc).isoformat()}"
-        metadata.updated_at = datetime.now(timezone.utc)
-        
-        await db.commit()
-        
-        logger.info(f"Template disabled: {template_id} by expert {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_action(
-            db=db,
-            action="template_disabled",
-            user_id=current_user.u_id,
-            resource_type="template",
-            resource_id=template_id,
-            details=f"Template '{template.api_name if template else 'Unknown'}' disabled by expert",
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=TemplateStatus.DRAFT.value,
-            message="Template disabled - reverted to draft status",
-            rejected_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error disabling template: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to disable template: {str(e)}"
-        )
+    """Disable an approved template (reverts status to draft)."""
+    return await _set_template_visibility(
+        template_id, TemplateStatus.DRAFT.value, request, db, current_user
+    )
 
 
 @router.post("/{template_id}/enable", response_model=TemplateApprovalResponse)
@@ -1398,75 +1329,12 @@ async def enable_template(
     template_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Re-enable a disabled template (sets status back to approved)
-    
-    This allows templates that were previously approved and then disabled
-    to be re-enabled without going through the full review process again.
-    
-    **Requires:** the caller owns the template (tenancy: nobody acts on another user's template)
-    """
-    try:
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == UUID(template_id), Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found"
-            )
-        
-        # Check if template was previously approved (look for DISABLED in remarks)
-        if metadata.status != TemplateStatus.DRAFT.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Template must be in 'draft' status to enable. Current status: '{metadata.status}'"
-            )
-        
-        # Enable template (set back to approved)
-        metadata.status = TemplateStatus.APPROVED.value
-        metadata.remarks = f"ENABLED: Template re-enabled by expert on {datetime.now(timezone.utc).isoformat()}"
-        metadata.updated_at = datetime.now(timezone.utc)
-        
-        await db.commit()
-        
-        logger.info(f"Template enabled: {template_id} by expert {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        template_result = await db.execute(select(Template).where(Template.t_id == UUID(template_id)))
-        template = template_result.scalar_one_or_none()
-        await audit_service.log_action(
-            db=db,
-            action="template_enabled",
-            user_id=current_user.u_id,
-            resource_type="template",
-            resource_id=template_id,
-            details=f"Template '{template.api_name if template else 'Unknown'}' re-enabled by expert",
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=TemplateStatus.APPROVED.value,
-            message="Template enabled - now available for dataset generation",
-            approved_by=str(current_user.u_id),
-            timestamp=datetime.now(timezone.utc)
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error enabling template: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to enable template: {str(e)}"
-        )
+    """Re-enable a disabled template (sets status to approved)."""
+    return await _set_template_visibility(
+        template_id, TemplateStatus.APPROVED.value, request, db, current_user
+    )
 
 
 @router.post("/{template_id}/toggle-visibility", response_model=TemplateApprovalResponse)
@@ -1474,97 +1342,12 @@ async def toggle_template_visibility(
     template_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Toggle template visibility for dataset generation (Simple ON/OFF)
-    
-    - ON (approved): Template visible in dataset page, can generate datasets
-    - OFF (draft): Template hidden from dataset page, cannot generate datasets
-    
-    This is a simplified workflow that replaces the submit/review/approve process.
-    User can directly toggle their own templates without expert approval.
-    """
-    try:
-        # Validate UUID format
-        validated_id = validate_uuid(template_id)
-        
-        # Get template to verify ownership
-        template_result = await db.execute(
-            select(Template).where(
-                Template.t_id == validated_id,
-                Template.u_id == current_user.u_id
-            )
-        )
-        template = template_result.scalar_one_or_none()
-        
-        if not template:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template not found or access denied"
-            )
-        
-        # Get metadata
-        metadata_result = await db.execute(
-            select(Metadata).where(Metadata.t_id == validated_id, Metadata.u_id == current_user.u_id)
-        )
-        metadata = metadata_result.scalar_one_or_none()
-        
-        if not metadata:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template metadata not found"
-            )
-        
-        # Toggle status: draft <-> approved
-        if metadata.status == TemplateStatus.APPROVED.value:
-            # Turn OFF - hide from dataset page
-            metadata.status = TemplateStatus.DRAFT.value
-            new_status = TemplateStatus.DRAFT.value
-            message = "Template hidden from dataset page"
-            action = "template_visibility_off"
-        else:
-            # Turn ON - show in dataset page (from draft, rejected, or review)
-            metadata.status = TemplateStatus.APPROVED.value
-            metadata.approved_by = current_user.u_id
-            metadata.approved_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            new_status = TemplateStatus.APPROVED.value
-            message = "Template now visible in dataset page"
-            action = "template_visibility_on"
-        
-        metadata.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        await db.commit()
-        
-        logger.info(f"Template visibility toggled: {template_id} -> {new_status} by user {current_user.u_id}")
-        
-        # Audit log
-        audit_service = get_audit_service()
-        await audit_service.log_action(
-            db=db,
-            action=action,
-            user_id=current_user.u_id,
-            resource_type="template",
-            resource_id=validated_id,
-            metadata_={"details": f"Template '{template.api_name}' visibility set to {'ON' if new_status == 'approved' else 'OFF'}"},
-            request=request
-        )
-        
-        return TemplateApprovalResponse(
-            template_id=template_id,
-            status=new_status,
-            message=message,
-            approved_by=str(current_user.u_id) if new_status == TemplateStatus.APPROVED.value else None,
-            timestamp=datetime.now(timezone.utc)
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error toggling template visibility: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to toggle template visibility: {str(e)}"
-        )
+    """Toggle template visibility between draft and approved."""
+    return await _set_template_visibility(
+        template_id, None, request, db, current_user
+    )
 
 
 # ============= VALIDATION =============

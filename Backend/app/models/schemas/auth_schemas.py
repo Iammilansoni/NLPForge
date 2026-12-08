@@ -105,12 +105,6 @@ class AuthCookieResponse(BaseModel):
     verification: Optional[dict] = None
 
 
-class TokenData(BaseModel):
-    """Token payload data"""
-    email: Optional[str] = None
-    user_id: Optional[str] = None
-
-
 class ForgotPasswordRequest(BaseModel):
     """Forgot password request"""
     email: EmailStr
@@ -138,16 +132,6 @@ class ChangePasswordRequest(BaseModel):
     @classmethod
     def passwords_match(cls, v: str, info: ValidationInfo) -> str:
         return _check_passwords_match(v, info, "new_password")
-
-
-class VerifyEmailRequest(BaseModel):
-    """Email verification request"""
-    token: str
-
-
-class RefreshTokenRequest(BaseModel):
-    """Refresh token request"""
-    refresh_token: str
 
 
 class ProfileUpdateRequest(BaseModel):

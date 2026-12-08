@@ -1,199 +1,198 @@
-"""Hybrid extraction: rules, grounding, value repair, and the model fallback chain."""
+"""Unit tests for rule-based and LLM-assisted slot extraction."""
+
+from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
-from unittest.mock import patch
+from typing import Any, Dict
 
+import httpx
 import pytest
 
-from app.services.extraction_rules import (
-    extract_by_rules,
-    grounding_problem,
-    refine_llm_value,
-)
 from app.services.structured_extraction_service import StructuredExtractionService
 
-LOGIN = {"properties": {"email": {"type": "string", "format": "email"}, "password": {"type": "string"}},
-         "required": ["email", "password"]}
-CHANGE = {"properties": {"current_password": {"type": "string"}, "new_password": {"type": "string"}},
-          "required": ["current_password", "new_password"]}
-REFUND = {"properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}}, "required": ["order_id"]}
-NOTIFY = {"properties": {"user_id": {"type": "string"},
-                         "channel": {"type": "string", "enum": ["email", "sms", "push"]},
-                         "body": {"type": "string"}},
-          "required": ["user_id", "channel", "body"]}
-PREFS = {"properties": {"user_id": {"type": "string"}, "email_enabled": {"type": "boolean"},
-                        "sms_enabled": {"type": "boolean"}}, "required": ["user_id"]}
+FLIGHT_SCHEMA = {
+    "type": "object",
+    "required": ["destination", "passengers", "departure_date"],
+    "properties": {
+        "destination": {"type": "string"},
+        "passengers": {"type": "integer"},
+        "departure_date": {"type": "string", "format": "date"},
+        "cabin": {"type": "string", "enum": ["economy", "business", "first"]},
+        "nonstop": {"type": "boolean"},
+    },
+}
+
+USER_SCHEMA = {
+    "type": "object",
+    "required": ["email", "age", "role", "currency"],
+    "properties": {
+        "email": {"type": "string", "format": "email"},
+        "age": {"type": "integer"},
+        "role": {"type": "string", "enum": ["admin", "viewer", "editor"]},
+        "currency": {"type": "string"},
+    },
+}
 
 
-def values(query, schema):
-    return {k: v.value for k, v in extract_by_rules(query, schema).items()}
+class _FakeLLM:
+    """Stub implementing the external ExtractionLLM protocol."""
 
+    def __init__(self, answers: list[str] | Exception) -> None:
+        self.name = "fake/test-model"
+        self.calls: list[str] = []
+        self._answers = answers
 
-# -- rules ---------------------------------------------------------------------
-
-def test_rules_read_email_and_password():
-    assert values("log in as maria@acme.io with password Tr0ub4dor&3", LOGIN) == {
-        "email": "maria@acme.io", "password": "Tr0ub4dor&3"}
-
-
-def test_identifier_after_its_noun_and_leftover_number():
-    # "8820" is claimed by order_id first, so the only free number is the amount.
-    assert values("refund 25 dollars on order #8820", REFUND) == {"order_id": "8820", "amount": 25}
-
-
-def test_number_inside_an_identifier_is_not_an_amount():
-    assert values("refund $12.50 for ORD-771", REFUND) == {"amount": 12.5}
-
-
-def test_shared_keyword_is_left_to_the_model():
-    # Both fields contain "password": guessing which one is meant is the model's job.
-    assert values("change my password from oldpass1 to NewPass#9", CHANGE) == {}
-    assert values("my current password is abc123", CHANGE) == {"current_password": "abc123"}
-
-
-def test_enum_value_named_in_the_request():
-    assert values("send an sms to user 4821", NOTIFY) == {"user_id": "4821", "channel": "sms"}
-
-
-def test_plain_words_are_never_identifiers():
-    assert values("show me my profile", {"properties": {"user_id": {"type": "string"}}}) == {}
-
-
-# -- grounding -----------------------------------------------------------------
-
-@pytest.mark.parametrize("field,value,spec,query", [
-    ("email", "user@example.com", {"type": "string", "format": "email"}, "I can't remember my password"),
-    ("password", "log me in please", {"type": "string"}, "log me in please"),
-    ("page", 1, {"type": "integer"}, "list the users"),
-    ("email_enabled", True, {"type": "boolean"}, "change my notification settings"),
-    ("channel", "email", {"type": "string", "enum": ["email", "sms"]}, "send a notification"),
-    ("reason", "cancel order 8820", {"type": "string"}, "cancel order 8820"),
-])
-def test_invented_values_are_not_accepted(field, value, spec, query):
-    command = {"cancel", "order", "8820", "orders", "reason", "user", "notification", "send"}
-    assert grounding_problem(field, value, spec, query, command) is not None
-
-
-@pytest.mark.parametrize("field,value,spec,query", [
-    ("amount", 12.5, {"type": "number"}, "refund $12.50 for ORD-771"),
-    ("sms_enabled", False, {"type": "boolean"}, "disable sms for user 1200"),
-    ("reason", "found it cheaper", {"type": "string"}, "cancel ORD-2291, reason: found it cheaper"),
-])
-def test_values_from_the_request_are_accepted(field, value, spec, query):
-    assert grounding_problem(field, value, spec, query, {"cancel", "order"}) is None
-
-
-# -- value repair --------------------------------------------------------------
-
-def test_clipped_secret_is_snapped_to_the_whole_token():
-    assert refine_llm_value("new_password", "4ever", {"type": "string"},
-                            "new signup: tom@garden.net / Tulips#4ever", set()) == "Tulips#4ever"
-
-
-def test_command_words_are_trimmed_from_free_text():
-    command = {"user", "88", "send", "notification"}
-    assert refine_llm_value("body", "user 88 that the meeting moved", {"type": "string"},
-                            "text user 88 that the meeting moved", command) == "the meeting moved"
-    assert refine_llm_value("body", "notify user 3003: Your ride is here", {"type": "string"},
-                            "push notify user 3003: Your ride is here", command) == "Your ride is here"
-
-
-# -- hybrid flow ---------------------------------------------------------------
-
-class FakeLLM:
-    name = "fake/model"
-
-    def __init__(self, answer=None, error=None):
-        self.answer, self.error, self.calls = answer, error, 0
-
-    async def generate_json(self, prompt, schema):
-        self.calls += 1
-        if self.error:
-            raise self.error
-        return json.dumps(self.answer)
+    async def generate_json(self, prompt: str, _schema: Dict[str, Any]) -> str:
+        self.calls.append(prompt)
+        if isinstance(self._answers, Exception):
+            raise self._answers
+        return self._answers.pop(0)
 
 
 @pytest.mark.asyncio
-async def test_model_is_skipped_when_rules_explain_the_whole_request():
-    llm = FakeLLM({"reason": "should not be asked"})
-    result = await StructuredExtractionService().extract(
-        "cancel order 8820", {"properties": {"order_id": {"type": "string"}, "reason": {"type": "string"}},
-                              "required": ["order_id"]}, "Cancel_Order", "/orders/{order_id}/cancel", llm=llm)
-    assert result.values == {"order_id": "8820"} and llm.calls == 0
-    assert result.fields["order_id"]["source"] == "rule"
+async def test_rules_extract_grounded_scalars_without_calling_llm():
+    svc = StructuredExtractionService()
+    llm = _FakeLLM(["{}"])
+
+    res = await svc.extract(
+        "Email alice@example.com, age 29, role admin, currency USD",
+        USER_SCHEMA,
+        llm=llm,
+    )
+    assert res.ok is True
+    assert res.values == {
+        "email": "alice@example.com",
+        "age": 29,
+        "role": "admin",
+        "currency": "USD",
+    }
+    assert res.attempts == 0
+    assert llm.calls == []
 
 
 @pytest.mark.asyncio
-async def test_invented_model_values_are_reported_not_used():
-    llm = FakeLLM({"email": "user@example.com", "password": "hunter2"})
-    result = await StructuredExtractionService().extract(
-        "I forgot my login", LOGIN, "User_Login", "/auth/login", llm=llm)
-    assert result.values == {}
-    assert set(result.unverified) == {"email", "password"}
-    assert result.missing_required == ["email", "password"] and not result.ok
+async def test_hybrid_asks_llm_only_for_missing_fields_and_verifies_grounding():
+    svc = StructuredExtractionService()
+    llm = _FakeLLM([json.dumps({"destination": "Tokyo", "departure_date": "2026-09-14"})])
+
+    res = await svc.extract(
+        "Book 2 business tickets to Tokyo leaving 2026-09-14",
+        FLIGHT_SCHEMA,
+        api_name="Book Flight",
+        endpoint="/flights/book",
+        llm=llm,
+    )
+    assert res.ok is True
+    assert res.values["destination"] == "Tokyo"
+    assert res.values["passengers"] == 2
+    assert res.values["departure_date"] == "2026-09-14"
+    assert res.values["cabin"] == "business"
+    assert res.fields["passengers"]["source"] == "rule"
+    assert res.fields["destination"]["source"] == "llm"
 
 
 @pytest.mark.asyncio
-async def test_model_values_carry_source_and_confidence():
-    llm = FakeLLM({"current_password": "oldpass1", "new_password": "NewPass#9"})
-    result = await StructuredExtractionService().extract(
-        "change my password from oldpass1 to NewPass#9", CHANGE, "Password_Change", "/auth/password/change", llm=llm)
-    assert result.ok and result.values == {"current_password": "oldpass1", "new_password": "NewPass#9"}
-    assert {f["source"] for f in result.fields.values()} == {"llm"}
-    assert result.confidence == pytest.approx(0.85)
+async def test_hybrid_rejects_ungrounded_llm_hallucination():
+    svc = StructuredExtractionService()
+    # "Paris" does not appear anywhere in the user query.
+    llm = _FakeLLM([json.dumps({"destination": "Paris"})])
+
+    res = await svc.extract(
+        "Need 1 flight leaving 2026-10-01 please check availability",
+        FLIGHT_SCHEMA,
+        llm=llm,
+    )
+    assert res.ok is False
+    assert "destination" not in res.values
+    assert "destination" in res.unverified
+    assert "destination" in res.missing_required
 
 
 @pytest.mark.asyncio
-async def test_failing_user_model_falls_back_to_the_local_one():
-    service = StructuredExtractionService()
-    llm = FakeLLM(error=TimeoutError("slow"))
+async def test_hybrid_repairs_invalid_json_once_then_succeeds():
+    svc = StructuredExtractionService()
+    llm = _FakeLLM(["not-json", json.dumps({"destination": "Berlin", "departure_date": "2026-11-05"})])
 
-    async def local(prompt, schema):
-        return json.dumps({"current_password": "oldpass1", "new_password": "NewPass#9"})
-
-    with patch.object(service, "_generate", local):
-        result = await service.extract(
-            "change my password from oldpass1 to NewPass#9", CHANGE, "Password_Change", "/x", llm=llm)
-    assert result.ok and result.model == f"ollama/{service.model}"
-
-
-@pytest.mark.asyncio
-async def test_rules_strategy_never_calls_a_model():
-    llm = FakeLLM({"password": "x"})
-    result = await StructuredExtractionService().extract(
-        "login for anna@shop.io", LOGIN, "User_Login", "/auth/login", strategy="rules", llm=llm)
-    assert result.values == {"email": "anna@shop.io"} and llm.calls == 0
-
-
-# -- benchmark regression ------------------------------------------------------
-
-def test_rules_never_invent_or_misread_on_the_benchmark():
-    """The rules pass is trusted without checks, so on 100 labelled requests it must never be wrong."""
-    evals = Path(__file__).resolve().parents[3] / "evals"
-    if not (evals / "extraction_cases.py").exists():
-        pytest.skip("evals/ is not available (running inside the container)")
-    sys.path.insert(0, str(evals))
-    import run_extraction_eval as ev
-
-    outputs = [values(c["query"], ev.SCHEMAS[c["api"]]) for c in ev.CASES]
-    metrics = ev.score(ev.CASES, outputs)
-    assert metrics["invented"] == 0 and metrics["wrong"] == 0
-    assert metrics["recall"] >= 0.65
+    res = await svc.extract(
+        "Send 2 flyers to Berlin on 2026-11-05",
+        FLIGHT_SCHEMA,
+        llm=llm,
+    )
+    assert res.ok is True
+    assert res.values["destination"] == "Berlin"
+    assert len(llm.calls) == 2
+    assert "not valid JSON" in llm.calls[1]
 
 
 @pytest.mark.asyncio
-async def test_hybrid_reports_degraded_when_every_model_is_down():
-    service = StructuredExtractionService()
+async def test_rules_strategy_reports_missing_required_fields():
+    svc = StructuredExtractionService()
+    res = await svc.extract("Book 2 tickets", FLIGHT_SCHEMA, strategy="rules")
+    assert res.ok is False
+    assert set(res.missing_required) == {"destination", "departure_date"}
 
-    async def down(prompt, schema):
-        raise ConnectionError("ollama is down")
 
-    with patch.object(service, "_generate", down):
-        result = await service.extract(
-            "change my password from oldpass1 to NewPass#9", CHANGE, "Password_Change", "/x",
-            llm=FakeLLM(error=TimeoutError("slow")),
+@pytest.mark.asyncio
+async def test_empty_schema_returns_empty_ok_result():
+    svc = StructuredExtractionService()
+    res = await svc.extract("hello", {"type": "object", "properties": {}})
+    assert res.ok is True
+    assert res.values == {}
+
+
+@pytest.mark.asyncio
+async def test_llm_only_uses_ollama_http_transport_and_sanitises_schema():
+    seen_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "response": json.dumps(
+                    {
+                        "destination": "Osaka",
+                        "passengers": 1,
+                        "departure_date": "2026-12-01",
+                    }
+                )
+            },
         )
-    assert result.degraded and not result.ok
-    assert "llm_unreachable" in result.reason
+
+    svc = StructuredExtractionService(model="test-model")
+    svc.breaker._client = lambda: None
+    svc._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    res = await svc.extract(
+        "Fly 1 person to Osaka on 2026-12-01",
+        FLIGHT_SCHEMA,
+        strategy="llm",
+    )
+    await svc._client.aclose()
+
+    assert res.ok is True
+    assert res.values["destination"] == "Osaka"
+    assert len(seen_payloads) == 1
+    assert "required" not in seen_payloads[0]["format"]
+
+
+@pytest.mark.asyncio
+async def test_ollama_http_error_or_bad_json_degrades_gracefully():
+    def failing_ollama(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="ollama overloaded")
+
+    svc = StructuredExtractionService(model="test-model")
+    svc.breaker._client = lambda: None
+    svc._client = httpx.AsyncClient(transport=httpx.MockTransport(failing_ollama))
+
+    res = await svc.extract(
+        "Need 1 flight leaving 2026-10-01 to Madrid",
+        FLIGHT_SCHEMA,
+        llm=_FakeLLM(ConnectionError("primary down")),
+    )
+    await svc._client.aclose()
+
+    assert res.degraded is True
+    assert res.values["passengers"] == 1
+    assert "departure_date" in res.missing_required

@@ -10,7 +10,7 @@ app/services/multi_model_semantic_service.py for the three-stage pipeline.
 import uuid
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -166,8 +166,14 @@ async def semantic_search(
     service = get_multi_model_semantic_service()
 
     # Parse optional UUIDs
-    dataset_id = uuid.UUID(body.dataset_id) if body.dataset_id else None
-    template_id = uuid.UUID(body.template_id) if body.template_id else None
+    try:
+        dataset_id = uuid.UUID(body.dataset_id) if body.dataset_id else None
+        template_id = uuid.UUID(body.template_id) if body.template_id else None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid dataset_id or template_id UUID format",
+        ) from exc
 
     result = await service.semantic_search(
         db=db,

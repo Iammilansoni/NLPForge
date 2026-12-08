@@ -161,12 +161,21 @@ async def test_outage_changes_nothing(test_db, providers):
 
 @requires_scratch_db
 @pytest.mark.asyncio
-async def test_partial_failure_skips_deprecation(test_db, providers, monkeypatch):
+async def test_partial_failure_skips_deprecation(test_db, providers):
+    from app.core.encryption import encrypt_api_key
+
     user = await make_user(test_db)
     for key in ("key-1", "key-2"):
-        test_db.add(LLMProviderConfig(u_id=user.u_id, name=key, provider="groq", model_name="m", api_key_encrypted=key))
+        test_db.add(
+            LLMProviderConfig(
+                u_id=user.u_id,
+                name=key,
+                provider="groq",
+                model_name="m",
+                api_key_encrypted=encrypt_api_key(key),
+            )
+        )
     await test_db.commit()
-    monkeypatch.setattr(catalog, "decrypt_api_key", lambda enc: enc)
 
     providers.set("groq", [llm("m"), llm("only-on-key-2")], api_key="key-2")
     providers.set("groq", [llm("m")], api_key="key-1")
@@ -221,11 +230,20 @@ async def test_announced_shutdown_retires(test_db, providers):
 
 @requires_scratch_db
 @pytest.mark.asyncio
-async def test_models_found_with_a_users_key_stay_private(test_db, providers, monkeypatch):
+async def test_models_found_with_a_users_key_stay_private(test_db, providers):
+    from app.core.encryption import encrypt_api_key
+
     alice, bob = await make_user(test_db), await make_user(test_db)
-    test_db.add(LLMProviderConfig(u_id=alice.u_id, name="g", provider="google", model_name="gemini", api_key_encrypted="enc"))
+    test_db.add(
+        LLMProviderConfig(
+            u_id=alice.u_id,
+            name="g",
+            provider="google",
+            model_name="gemini",
+            api_key_encrypted=encrypt_api_key("alice-key"),
+        )
+    )
     await test_db.commit()
-    monkeypatch.setattr(catalog, "decrypt_api_key", lambda enc: "alice-key")
     providers.set("ollama", [llm("shared")])
     providers.set("google", [llm("gemini"), llm("alice-fine-tune")], api_key="alice-key")
 
@@ -239,12 +257,19 @@ async def test_models_found_with_a_users_key_stay_private(test_db, providers, mo
 
 @requires_scratch_db
 @pytest.mark.asyncio
-async def test_deleted_connection_retires_its_models(test_db, providers, monkeypatch):
+async def test_deleted_connection_retires_its_models(test_db, providers):
+    from app.core.encryption import encrypt_api_key
+
     user = await make_user(test_db)
-    config = LLMProviderConfig(u_id=user.u_id, name="g", provider="groq", model_name="other", api_key_encrypted="enc")
+    config = LLMProviderConfig(
+        u_id=user.u_id,
+        name="g",
+        provider="groq",
+        model_name="other",
+        api_key_encrypted=encrypt_api_key("k"),
+    )
     test_db.add(config)
     await test_db.commit()
-    monkeypatch.setattr(catalog, "decrypt_api_key", lambda enc: "k")
     providers.set("groq", [llm("llama-70b")], api_key="k")
     await catalog.sync_catalog(test_db, user_id=user.u_id, include_global=False)
     assert "llama-70b" in await rows(test_db, scope=str(user.u_id))

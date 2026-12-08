@@ -16,7 +16,7 @@ fills only the rest, and any value it proposes has to appear in the request befo
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
 ![Ollama](https://img.shields.io/badge/Ollama-local%20LLM-000000?logo=ollama&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-229-2ea44f)
+![Tests](https://img.shields.io/badge/tests-94-2ea44f)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 [Demo](#demo) · [Results](#measured-results) · [Quick start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](evals/README.md)
@@ -43,7 +43,7 @@ fills only the rest, and any value it proposes has to appear in the request befo
 vibes) · a hybrid rules + LLM extractor with a grounding check against hallucination · async
 FastAPI with PostgreSQL + pgvector, row-level multi-tenancy, Celery and Redis · a provider-agnostic
 model layer with automatic lifecycle management · a Next.js 16 / TypeScript product UI ·
-229 tests.
+94 tests.
 
 ## How it works
 
@@ -164,7 +164,7 @@ http://localhost:8000/docs.
 | AI / ML | pgvector HNSW, Ollama (`nomic-embed-text`, `llama3.2:3b`), fastembed ONNX, FlashRank, 20+ provider APIs |
 | Data | PostgreSQL 16 + pgvector (row-level security), Redis |
 | Frontend | Next.js 16 (App Router), React, TypeScript, Tailwind, TanStack Query |
-| Tooling | Docker Compose, GitHub Actions (lint, 229 tests, Postgres integration, accuracy gate, frontend build), Playwright |
+| Tooling | Docker Compose, GitHub Actions (lint, 94 tests, Postgres integration, accuracy gate, frontend build), Playwright |
 
 <details>
 <summary><b>Architecture and project structure</b></summary>
@@ -239,8 +239,9 @@ but hasn't been exercised end to end.
 
 | Suite | Scope | CI |
 |---|---|---|
-| `Backend/tests/unit` (197) | routing, grounded extraction, embedding clients, model discovery, tenancy SQL, auth | yes |
-| `Backend/tests/integration` (32) | real Postgres: migrations on an empty database, model-catalogue lifecycle, cross-tenant isolation as a non-superuser; auth and dataset API flows | catalogue + RLS suites |
+| `Backend/tests/unit` (50) | routing math, grounded extraction, LLM/embedding HTTP boundaries, model discovery, auth/denylist | yes |
+| `Backend/tests/api` (28) | real FastAPI + DB flows on SQLite: auth, OTP, password reset, templates/review, LLM config, audit, datasets | yes |
+| `Backend/tests/integration` (16) | real Postgres: migrations on an empty DB, model-catalogue lifecycle, pgvector HNSW query, cross-tenant RLS isolation as a non-superuser | catalogue, pgvector & RLS |
 | `evals/run_eval.py` | routing accuracy; merge gate at Hit@1 ≥ 0.78 | yes |
 | `evals/run_extraction_eval.py` | extraction precision, recall, invented values, latency | manual (needs the local LLM) |
 | `scripts/smoke_test.py` | full user loop against a running stack | manual |

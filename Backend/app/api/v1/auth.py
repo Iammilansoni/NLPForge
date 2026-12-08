@@ -631,7 +631,7 @@ async def forgot_password(
         
         # Generate secure token
         reset_token = secrets.token_urlsafe(32)
-        expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
         
         # Get client IP
         client_ip = request.client.host if request.client else None
@@ -728,7 +728,12 @@ async def reset_password(
         )
     
     # Check if token is expired
-    if reset_record.expires_at < datetime.now(timezone.utc):
+    expires_at = (
+        reset_record.expires_at.replace(tzinfo=None)
+        if reset_record.expires_at.tzinfo
+        else reset_record.expires_at
+    )
+    if expires_at < datetime.now(timezone.utc).replace(tzinfo=None):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Reset token has expired. Please request a new one."
@@ -794,7 +799,12 @@ async def verify_reset_token(
     if not reset_record:
         return {"valid": False, "message": "Invalid reset token"}
     
-    if reset_record.expires_at < datetime.now(timezone.utc):
+    expires_at = (
+        reset_record.expires_at.replace(tzinfo=None)
+        if reset_record.expires_at.tzinfo
+        else reset_record.expires_at
+    )
+    if expires_at < datetime.now(timezone.utc).replace(tzinfo=None):
         return {"valid": False, "message": "Reset token has expired"}
     
     return {"valid": True, "email": reset_record.email}
